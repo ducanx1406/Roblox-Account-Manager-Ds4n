@@ -1,0 +1,75 @@
+name: Build & Release Windows Binary
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Windows x64 Release (Ds4n)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit & integration tests
+        run: cargo test
+
+      - name: Run Clippy linter
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build optimized Windows release binary
+        run: cargo build --release
+
+      - name: Run Windows DPAPI & discovery self-test
+        run: ./target/release/Roblox-Account-Manager-Ds4n.exe --self-test
+
+      - name: Package release archive
+        id: pkg
+        shell: pwsh
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = if ($env:REF_NAME -like "v*") { $env:REF_NAME } else { "v1.0.0" }
+          New-Item -ItemType Directory -Force -Path dist/package | Out-Null
+          Copy-Item target/release/Roblox-Account-Manager-Ds4n.exe dist/Roblox-Account-Manager-Ds4n.exe
+          Copy-Item target/release/Roblox-Account-Manager-Ds4n.exe dist/package/
+          Copy-Item README.md dist/package/
+          Copy-Item LICENSE dist/package/
+          Copy-Item CHANGELOG.md dist/package/
+          if (Test-Path docs/HUONG_DAN_CHI_TIET.md) {
+            Copy-Item docs/HUONG_DAN_CHI_TIET.md dist/package/
+          }
+          $zipName = "Roblox-Account-Manager-Ds4n-$tag-win64.zip"
+          Compress-Archive -Path dist/package/* -DestinationPath "dist/$zipName" -Force
+          "zip_path=dist/$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Roblox Account Manager Ds4n ${{ github.ref_name }}
+          generate_release_notes: true
+          body: |
+            ## Roblox Account Manager • by Ds4n (${{ github.ref_name }})
+
+            Phiên bản viết lại hoàn toàn bằng **Rust** siêu nhẹ (~5 MB, 0% WebView/Chromium), kết hợp giao diện quản lý tài khoản + Custom Theme của **Roblox Account Manager** với cơ chế mở đa cửa sổ trực tiếp của **MultiRoblox**, tối ưu riêng cho người dùng **Việt Nam** (không đăng nhập qua `roblox.com`).
+
+            ### Tải về & Sử dụng ngay
+            - Tải trực tiếp **`Roblox-Account-Manager-Ds4n.exe`** (chỉ 1 file duy nhất, chạy ngay trên Windows 10/11 64-bit) hoặc bản nén `.zip` kèm hướng dẫn chi tiết.
+          files: |
+            dist/Roblox-Account-Manager-Ds4n.exe
+            ${{ steps.pkg.outputs.zip_path }}
