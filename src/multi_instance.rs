@@ -11,7 +11,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetProcessTimes, OpenEventW, OpenProcess, QueryFullProcessImageNameW,
-    TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    ReleaseMutex, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
     SYNCHRONIZATION_SYNCHRONIZE,
 };
 
@@ -43,6 +43,7 @@ impl MultiInstanceGuard {
             Err(err) => {
                 // SAFETY: `m_handle` was just returned non-null from `CreateMutexW`.
                 unsafe {
+                    ReleaseMutex(m_handle);
                     CloseHandle(m_handle);
                 }
                 return Err(err);
@@ -52,7 +53,9 @@ impl MultiInstanceGuard {
         if is_named_event_held(event_blocker_name) {
             // SAFETY: Both handles are valid kernel mutex handles.
             unsafe {
+                ReleaseMutex(e_handle);
                 CloseHandle(e_handle);
+                ReleaseMutex(m_handle);
                 CloseHandle(m_handle);
             }
             return Err("Không thể chiếm khóa ROBLOX_singletonEvent dưới dạng Mutex.".into());
@@ -78,13 +81,15 @@ impl MultiInstanceGuard {
 
 impl Drop for MultiInstanceGuard {
     fn drop(&mut self) {
-        // SAFETY: Handles are closed at most once on drop and zeroed immediately.
+        // SAFETY: Releases ownership and closes each valid mutex handle once on drop.
         unsafe {
             if !self.event_blocker_handle.is_null() {
+                ReleaseMutex(self.event_blocker_handle);
                 CloseHandle(self.event_blocker_handle);
                 self.event_blocker_handle = null_mut();
             }
             if !self.mutex_handle.is_null() {
+                ReleaseMutex(self.mutex_handle);
                 CloseHandle(self.mutex_handle);
                 self.mutex_handle = null_mut();
             }

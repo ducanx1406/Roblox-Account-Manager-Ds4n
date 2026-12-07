@@ -1,4 +1,6 @@
+pub mod app;
 pub mod crypto;
+pub mod dialogs;
 pub mod models;
 pub mod multi_instance;
 pub mod roblox;

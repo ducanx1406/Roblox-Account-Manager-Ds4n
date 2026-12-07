@@ -1,5 +1,6 @@
 # Rust build artifacts
 /target/
+/Roblox-Account-Manager-Ds4n.exe
 **/*.rs.bk
 
 # User runtime data (contains DPAPI-encrypted account sessions - NEVER commit!)
@@ -13,6 +14,8 @@ theme.json
 
 # Temporary / OS files
 .superpowers/
+graphify-out/.graphify_*
+graphify-out/cache/
 Thumbs.db
 .DS_Store
 *.log

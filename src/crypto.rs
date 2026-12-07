@@ -210,7 +210,7 @@ mod tests {
 
     #[test]
     fn cookies_dat_roundtrip_synthesizes_and_extracts_roblosecurity() {
-        let sample_token = "_|WARNING:-DO-NOT-SHARE-THIS.|_ABCDEF0123456789";
+        let sample_token = "sample_session_token_abcdef0123456789";
         let json =
             build_cookies_dat_from_roblosecurity(&format!("  .ROBLOSECURITY={sample_token}  "))
                 .expect("build cookies dat");
@@ -224,10 +224,10 @@ mod tests {
 
     #[test]
     fn extract_roblosecurity_from_multi_cookie_netscape_blob() {
-        let blob = "#HttpOnly_.roblox.com\tTRUE\t/\tFALSE\t0\tGuestData\tUserID=-123; #HttpOnly_.roblox.com\tTRUE\t/\tTRUE\t0\t.ROBLOSECURITY\t_|WARNING:-TEST|_XYZ999; #HttpOnly_.roblox.com\tTRUE\t/\tFALSE\t0\trbx-ip2\trbx-ip2";
+        let blob = "#HttpOnly_.roblox.com\tTRUE\t/\tFALSE\t0\tGuestData\tUserID=-123; #HttpOnly_.roblox.com\tTRUE\t/\tTRUE\t0\t.ROBLOSECURITY\tsample_blob_token_xyz999; #HttpOnly_.roblox.com\tTRUE\t/\tFALSE\t0\trbx-ip2\trbx-ip2";
         assert_eq!(
             extract_roblosecurity_from_cookie_blob(blob).as_deref(),
-            Some("_|WARNING:-TEST|_XYZ999")
+            Some("sample_blob_token_xyz999")
         );
     }
 

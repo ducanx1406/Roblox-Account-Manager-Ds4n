@@ -259,7 +259,7 @@ pub fn parse_bulk_credentials(input: &str) -> Vec<(String, String)> {
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
             continue;
         }
-        let split = line.split_once(':').or_else(|| line.split_once('|'));
+        let split = line.find([':', '|']).map(|i| (&line[..i], &line[i + 1..]));
         if let Some((user, pass)) = split {
             let u = user.trim();
             let p = pass.trim();
@@ -371,13 +371,14 @@ mod tests {
 
     #[test]
     fn parse_bulk_credentials_preserves_colons_in_passwords_and_crlf() {
-        let raw = "\r\n# comment line\r\nacc_one:pass:with:colons!\r\nacc_two|pipe_pass\r\ninvalid_line\r\n:empty_user\r\nempty_pass:\r\n";
+        let raw = "\r\n# comment line\r\nacc_one:pass:with:colons!\r\nacc_two|pipe_pass\r\nacc_three|pipe:with:colon\r\ninvalid_line\r\n:empty_user\r\nempty_pass:\r\n";
         let parsed = parse_bulk_credentials(raw);
         assert_eq!(
             parsed,
             vec![
                 ("acc_one".to_string(), "pass:with:colons!".to_string()),
                 ("acc_two".to_string(), "pipe_pass".to_string()),
+                ("acc_three".to_string(), "pipe:with:colon".to_string()),
             ]
         );
     }
@@ -447,7 +448,7 @@ mod tests {
 
         let mut acc = Account::new_credentials("vn_player_01", "SuperSecret123!");
         acc.alias = "Main Farm".to_string();
-        acc.roblosecurity = Some("_|WARNING:-TEST|_COOKIE123".to_string());
+        acc.roblosecurity = Some("sample_saved_cookie_123".to_string());
 
         let store = AccountStore {
             accounts: vec![acc],
@@ -461,7 +462,7 @@ mod tests {
             "password leaked in plaintext!"
         );
         assert!(
-            !raw_lossy.contains("COOKIE123"),
+            !raw_lossy.contains("sample_saved_cookie_123"),
             "cookie leaked in plaintext!"
         );
 
@@ -476,7 +477,7 @@ mod tests {
             .expect("some json");
         assert_eq!(
             crypto::extract_roblosecurity_from_cookies_dat(&synth).unwrap(),
-            "_|WARNING:-TEST|_COOKIE123"
+            "sample_saved_cookie_123"
         );
 
         // Save second time to generate .bak, then corrupt primary and verify backup recovery

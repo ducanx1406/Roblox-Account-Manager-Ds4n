@@ -7,6 +7,7 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -15,11 +16,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_RETURN, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId,
-    IsWindowVisible, SetCursorPos, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
+    GetWindowThreadProcessId, IsWindowVisible, SetCursorPos, SetForegroundWindow, ShowWindow,
+    SW_RESTORE,
 };
 
 const MIN_PLAYER_BYTES: u64 = 5 * 1024 * 1024;
+static INPUT_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone)]
 pub struct PublicServer {
@@ -36,14 +39,38 @@ pub struct LaunchOutcome {
     pub hwnd: Option<isize>,
     pub captured_session: Option<(String, String)>,
     pub resolved_user: Option<(Option<u64>, String, String)>,
+    pub resolved_from_api: bool,
+}
+
+fn make_hold_path(cookie_path: &Path) -> PathBuf {
+    let mut hold_os = cookie_path.as_os_str().to_os_string();
+    hold_os.push(".ds4nhold");
+    PathBuf::from(hold_os)
+}
+
+/// Restores an orphaned `RobloxCookies.dat.ds4nhold` left behind by an abnormal termination.
+pub fn restore_orphan_hold_file(cookie_path: &Path) -> bool {
+    let hold = make_hold_path(cookie_path);
+    if !hold.exists() {
+        return false;
+    }
+    for _ in 0..5 {
+        if std::fs::copy(&hold, cookie_path).is_ok() {
+            let _ = std::fs::remove_file(&hold);
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    false
 }
 
 /// RAII guard that backs up `RobloxCookies.dat` before swapping or clearing it,
-/// and restores the original file when dropped.
+/// and reliably restores the original file when dropped.
 pub struct CookieSwapGuard {
     cookie_path: PathBuf,
     hold_path: PathBuf,
     had_original: bool,
+    preexisting_token: Option<String>,
 }
 
 impl CookieSwapGuard {
@@ -51,44 +78,74 @@ impl CookieSwapGuard {
         if let Some(parent) = cookie_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let mut hold_os = cookie_path.as_os_str().to_os_string();
-        hold_os.push(".ds4nhold");
-        let hold_path = PathBuf::from(hold_os);
+        let hold_path = make_hold_path(cookie_path);
 
-        // If a previous crash left `.ds4nhold`, preserve it as the true backup.
+        let preexisting_token = std::fs::read_to_string(cookie_path)
+            .ok()
+            .and_then(|raw| crypto::extract_roblosecurity_from_cookies_dat(&raw).ok())
+            .or_else(|| {
+                std::fs::read_to_string(&hold_path)
+                    .ok()
+                    .and_then(|raw| crypto::extract_roblosecurity_from_cookies_dat(&raw).ok())
+            });
+
+        let mut created_fresh_hold = false;
         let had_original = if hold_path.exists() {
             true
         } else if cookie_path.exists() {
             std::fs::copy(cookie_path, &hold_path)
                 .map_err(|e| format!("Không thể sao lưu RobloxCookies.dat: {e}"))?;
+            created_fresh_hold = true;
             true
         } else {
             false
         };
 
-        match desired_json {
-            Some(json) => {
-                std::fs::write(cookie_path, json)
-                    .map_err(|e| format!("Không thể nạp phiên tài khoản: {e}"))?;
-            }
+        let swap_res = match desired_json {
+            Some(json) => std::fs::write(cookie_path, json)
+                .map_err(|e| format!("Không thể nạp phiên tài khoản: {e}")),
             None => {
                 if cookie_path.exists() {
                     std::fs::remove_file(cookie_path)
-                        .map_err(|e| format!("Không thể tạo phiên đăng nhập mới: {e}"))?;
+                        .map_err(|e| format!("Không thể tạo phiên đăng nhập mới: {e}"))
+                } else {
+                    Ok(())
                 }
             }
+        };
+
+        if let Err(err) = swap_res {
+            if created_fresh_hold {
+                let _ = std::fs::remove_file(&hold_path);
+            }
+            return Err(err);
         }
 
         Ok(Self {
             cookie_path: cookie_path.to_path_buf(),
             hold_path,
             had_original,
+            preexisting_token,
         })
     }
 
     pub fn capture_current(&self) -> Option<(String, String)> {
+        self.capture_fresh_session(&HashSet::new())
+    }
+
+    /// Captures a newly written `.ROBLOSECURITY` session, rejecting any pre-existing or background-flushed tokens.
+    pub fn capture_fresh_session(
+        &self,
+        extra_ignored: &HashSet<String>,
+    ) -> Option<(String, String)> {
         let raw = std::fs::read_to_string(&self.cookie_path).ok()?;
         let token = crypto::extract_roblosecurity_from_cookies_dat(&raw).ok()?;
+        if self.preexisting_token.as_deref() == Some(token.as_str()) {
+            return None;
+        }
+        if extra_ignored.contains(&token) {
+            return None;
+        }
         Some((raw, token))
     }
 }
@@ -96,8 +153,16 @@ impl CookieSwapGuard {
 impl Drop for CookieSwapGuard {
     fn drop(&mut self) {
         if self.had_original && self.hold_path.exists() {
-            let _ = std::fs::copy(&self.hold_path, &self.cookie_path);
-            let _ = std::fs::remove_file(&self.hold_path);
+            // Retry on transient Windows file sharing violations; NEVER delete `.ds4nhold` unless copy succeeded!
+            for attempt in 0..6 {
+                if std::fs::copy(&self.hold_path, &self.cookie_path).is_ok() {
+                    let _ = std::fs::remove_file(&self.hold_path);
+                    break;
+                }
+                if attempt < 5 {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }
         } else if !self.had_original && self.cookie_path.exists() {
             let _ = std::fs::remove_file(&self.cookie_path);
         }
@@ -126,7 +191,10 @@ pub fn validate_player_exe(path: &Path) -> Result<(), String> {
         .and_then(|n| n.to_str())
         .unwrap_or_default();
     if !name.eq_ignore_ascii_case("RobloxPlayerBeta.exe") {
-        return Err("Vui lòng chọn đúng file RobloxPlayerBeta.exe (không chọn Studio hoặc Installer).".into());
+        return Err(
+            "Vui lòng chọn đúng file RobloxPlayerBeta.exe (không chọn Studio hoặc Installer)."
+                .into(),
+        );
     }
     let len = std::fs::metadata(path)
         .map(|m| m.len())
@@ -157,7 +225,6 @@ fn scan_versions_dir(root: &Path, out: &mut Vec<(SystemTime, PathBuf)>) {
     }
 }
 
-/// Resolves `RobloxPlayerBeta.exe` from custom path, active process, or standard install folders.
 pub fn discover_player_exe(custom_path: Option<&Path>) -> Option<PathBuf> {
     if let Some(custom) = custom_path {
         if validate_player_exe(custom).is_ok() {
@@ -194,7 +261,7 @@ pub fn discover_player_exe(custom_path: Option<&Path>) -> Option<PathBuf> {
         }
     }
 
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
     candidates.into_iter().map(|(_, p)| p).next()
 }
 
@@ -235,7 +302,6 @@ struct AuthenticatedUserResp {
     display_name: String,
 }
 
-/// Queries `https://users.roblox.com/v1/users/authenticated` (reachable directly on Vietnam IPs).
 pub fn fetch_authenticated_user(session_token: &str) -> Option<(u64, String, String)> {
     let clean = crypto::clean_roblosecurity_token(session_token).ok()?;
     let agent = ureq::AgentBuilder::new()
@@ -270,7 +336,6 @@ struct ServerEntry {
     fps: f32,
 }
 
-/// Fetches public servers for `place_id` from `games.roblox.com` (reachable on Vietnam IPs).
 pub fn fetch_public_servers(place_id: u64) -> Result<Vec<PublicServer>, String> {
     let url = format!(
         "https://games.roblox.com/v1/games/{place_id}/servers/Public?sortOrder=Desc&limit=25"
@@ -299,12 +364,13 @@ pub fn fetch_public_servers(place_id: u64) -> Result<Vec<PublicServer>, String> 
         .collect())
 }
 
-/// Imports the account currently signed into the local Roblox Desktop client.
 pub fn import_current_local_account() -> Result<Account, String> {
     let cookie_path =
         default_cookies_dat_path().ok_or("Không tìm thấy thư mục %LOCALAPPDATA%\\Roblox")?;
     if !cookie_path.exists() {
-        return Err("Chưa có tài khoản nào đang đăng nhập sẵn trong ứng dụng Roblox trên máy.".into());
+        return Err(
+            "Chưa có tài khoản nào đang đăng nhập sẵn trong ứng dụng Roblox trên máy.".into(),
+        );
     }
     let raw_json = std::fs::read_to_string(&cookie_path)
         .map_err(|e| format!("Không đọc được RobloxCookies.dat: {e}"))?;
@@ -348,8 +414,19 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, &mut pid);
     if pid == ctx.target_pid && IsWindowVisible(hwnd) != 0 && GetWindowTextLengthW(hwnd) > 0 {
-        ctx.found_hwnd = hwnd;
-        return 0;
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rect) != 0
+            && (rect.right - rect.left) >= 300
+            && (rect.bottom - rect.top) >= 300
+        {
+            ctx.found_hwnd = hwnd;
+            return 0;
+        }
     }
     1
 }
@@ -370,6 +447,19 @@ pub fn find_window_for_pid(pid: u32) -> Option<isize> {
     }
 }
 
+fn sleep_cancelable(total: Duration, cancel: &AtomicBool) -> bool {
+    let step = Duration::from_millis(120);
+    let deadline = Instant::now() + total;
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(rem.min(step));
+    }
+    !cancel.load(Ordering::Relaxed)
+}
+
 pub fn wait_for_new_roblox_window(
     existing_pids: &HashSet<u32>,
     timeout: Duration,
@@ -388,7 +478,9 @@ pub fn wait_for_new_roblox_window(
                 return Some((p.pid, hwnd));
             }
         }
-        std::thread::sleep(Duration::from_millis(500));
+        if !sleep_cancelable(Duration::from_millis(450), cancel) {
+            return None;
+        }
     }
     None
 }
@@ -461,7 +553,7 @@ fn send_unicode_text(text: &str) {
     }
 }
 
-/// Focuses the newly opened Roblox desktop window and fills the user's configured Username + Password.
+/// Serializes input, verifies `hwnd` is genuinely the foreground window before typing, and fills Username + Password.
 pub fn fill_login_fields(
     hwnd_val: isize,
     username: &str,
@@ -469,6 +561,10 @@ pub fn fill_login_fields(
     rel_x: f32,
     rel_y: f32,
 ) -> Result<(), String> {
+    let _guard = INPUT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
     let hwnd = hwnd_val as HWND;
     if hwnd.is_null() {
         return Err("Không tìm thấy cửa sổ Roblox để điền tài khoản.".into());
@@ -486,6 +582,9 @@ pub fn fill_login_fields(
         BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
         std::thread::sleep(Duration::from_millis(220));
+        if GetForegroundWindow() != hwnd {
+            return Err("Cửa sổ Roblox không nằm trên cùng (bị che bởi cửa sổ khác). Đã dừng tự động gõ để bảo vệ mật khẩu.".into());
+        }
         if GetWindowRect(hwnd, &mut rect) == 0 {
             return Err("Không đọc được tọa độ cửa sổ Roblox.".into());
         }
@@ -498,7 +597,7 @@ pub fn fill_login_fields(
     let target_x = rect.left + ((width as f32) * rx) as i32;
     let target_y = rect.top + ((height as f32) * ry) as i32;
 
-    // SAFETY: Moves cursor to the username field of the user's Roblox window and clicks once.
+    // SAFETY: Moves cursor to the username field of the verified foreground Roblox window and clicks once.
     unsafe {
         SetCursorPos(target_x, target_y);
         std::thread::sleep(Duration::from_millis(80));
@@ -531,9 +630,12 @@ pub fn fill_login_fields(
             },
         ];
         SendInput(2, click.as_ptr(), size_of::<INPUT>() as i32);
+        std::thread::sleep(Duration::from_millis(160));
+        if GetForegroundWindow() != hwnd {
+            return Err("Cửa sổ Roblox mất tiêu điểm sau khi click. Đã dừng gõ để tránh nhập nhầm cửa sổ.".into());
+        }
     }
 
-    std::thread::sleep(Duration::from_millis(180));
     clear_active_field();
     std::thread::sleep(Duration::from_millis(60));
     send_unicode_text(username);
@@ -543,6 +645,10 @@ pub fn fill_login_fields(
     std::thread::sleep(Duration::from_millis(150));
 
     if !password.is_empty() {
+        // SAFETY: Re-verifies foreground window immediately before typing password.
+        if unsafe { GetForegroundWindow() } != hwnd {
+            return Err("Cửa sổ Roblox mất tiêu điểm trước khi điền mật khẩu. Đã hủy gõ mật khẩu.".into());
+        }
         clear_active_field();
         std::thread::sleep(Duration::from_millis(60));
         send_unicode_text(password);
@@ -552,13 +658,12 @@ pub fn fill_login_fields(
     Ok(())
 }
 
-/// Launches a single Roblox desktop instance for `account` (or blank login capture when `account` is `None`),
-/// handling session swap, optional first-time auto-fill, and live session capture.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_account_instance(
     player_exe: &Path,
     account: Option<&Account>,
     place_target: Option<&PlaceTarget>,
+    known_tokens: &HashSet<String>,
     auto_fill: bool,
     auto_fill_delay_ms: u64,
     rel_x: f32,
@@ -584,13 +689,13 @@ pub fn launch_account_instance(
 
     let guard = CookieSwapGuard::prepare(&cookie_path, desired_session.as_deref())?;
 
-    // If launching without a saved session, always open `-app` so the user reaches the Login screen first.
     let arg = if has_saved_session {
         crate::models::build_roblox_launch_arg(place_target)
     } else {
         "-app".to_string()
     };
 
+    let spawn_time = SystemTime::now();
     let work_dir = player_exe.parent().unwrap_or_else(|| Path::new("."));
     Command::new(player_exe)
         .arg(&arg)
@@ -605,42 +710,36 @@ pub fn launch_account_instance(
     });
 
     let found = wait_for_new_roblox_window(&existing_pids, Duration::from_secs(55), cancel);
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Đã dừng theo yêu cầu.".into());
+    }
     let (pid, hwnd) = match found {
         Some((p, h)) => (Some(p), Some(h)),
         None => (None, None),
     };
 
     if has_saved_session {
-        // Give the new client time to finish reading RobloxCookies.dat into memory before restoring/next swap.
-        for _ in 0..7 {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
+        let _ = sleep_cancelable(Duration::from_millis(3500), cancel);
         return Ok(LaunchOutcome {
             pid,
             hwnd,
             captured_session: None,
             resolved_user: None,
+            resolved_from_api: false,
         });
     }
 
-    // Fresh login path: optional auto-fill + watch for newly written session in RobloxCookies.dat
     if auto_fill {
         if let (Some(h), Some(acc)) = (hwnd, account) {
             if !acc.username.is_empty() {
                 on_progress("Đang chờ giao diện đăng nhập Roblox tải xong để tự điền...");
-                let steps = (auto_fill_delay_ms / 250).max(1);
-                for _ in 0..steps {
-                    if cancel.load(Ordering::Relaxed) {
-                        break;
+                if sleep_cancelable(Duration::from_millis(auto_fill_delay_ms), cancel) {
+                    match fill_login_fields(h, &acc.username, &acc.password, rel_x, rel_y) {
+                        Ok(()) => on_progress(
+                            "Đã điền thông tin vào cửa sổ Roblox. Đang chờ hoàn tất đăng nhập để lưu phiên...",
+                        ),
+                        Err(e) => on_progress(&format!("{e} (Hãy tự đăng nhập để app lưu phiên)")),
                     }
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-                if !cancel.load(Ordering::Relaxed) {
-                    let _ = fill_login_fields(h, &acc.username, &acc.password, rel_x, rel_y);
-                    on_progress("Đã điền thông tin vào cửa sổ Roblox. Đang chờ hoàn tất đăng nhập để lưu phiên...");
                 }
             }
         }
@@ -650,10 +749,10 @@ pub fn launch_account_instance(
 
     let mut captured_session = None;
     let mut resolved_user = None;
+    let mut resolved_from_api = false;
     if wait_capture_secs > 0 {
         let deadline = Instant::now() + Duration::from_secs(wait_capture_secs);
         while Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
-            // Stop waiting early if the user closed that new Roblox window
             if let Some(new_pid) = pid {
                 let still_alive = multi_instance::list_roblox_processes()
                     .iter()
@@ -662,19 +761,28 @@ pub fn launch_account_instance(
                     break;
                 }
             }
-            if let Some((raw_json, token)) = guard.capture_current() {
-                let info = fetch_authenticated_user(&token)
-                    .map(|(uid, name, disp)| (Some(uid), name, disp))
-                    .or_else(|| {
-                        default_app_storage_path()
-                            .and_then(|p| read_local_app_storage_user(&p))
-                    });
+            if let Some((raw_json, token)) = guard.capture_fresh_session(known_tokens) {
+                if let Some((uid, name, disp)) = fetch_authenticated_user(&token) {
+                    resolved_user = Some((Some(uid), name, disp));
+                    resolved_from_api = true;
+                } else if let Some(p) = default_app_storage_path() {
+                    // Only trust appStorage.json offline fallback if modified AFTER we spawned this client!
+                    let fresh_enough = std::fs::metadata(&p)
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|mtime| {
+                            mtime >= spawn_time.checked_sub(Duration::from_secs(1)).unwrap_or(spawn_time)
+                        });
+                    if fresh_enough {
+                        resolved_user = read_local_app_storage_user(&p);
+                    }
+                }
                 captured_session = Some((raw_json, token));
-                resolved_user = info;
-                std::thread::sleep(Duration::from_millis(1200));
+                let _ = sleep_cancelable(Duration::from_millis(1000), cancel);
                 break;
             }
-            std::thread::sleep(Duration::from_millis(800));
+            if !sleep_cancelable(Duration::from_millis(750), cancel) {
+                break;
+            }
         }
     }
 
@@ -683,6 +791,7 @@ pub fn launch_account_instance(
         hwnd,
         captured_session,
         resolved_user,
+        resolved_from_api,
     })
 }
 
@@ -739,15 +848,37 @@ mod tests {
         assert_eq!(restored_tok, "sample_session_main");
 
         {
+            let mut extra_ignored = HashSet::new();
+            extra_ignored.insert("background_running_alt_token".to_string());
+
             let guard = CookieSwapGuard::prepare(&cookie_file, None).unwrap();
             assert!(!cookie_file.exists());
-            assert!(guard.capture_current().is_none());
+            assert!(guard.capture_fresh_session(&extra_ignored).is_none());
 
+            // Simulate background Roblox client flushing either the original token or an already-running alt's token: must be ignored!
+            std::fs::write(&cookie_file, &original_json).unwrap();
+            assert!(
+                guard.capture_fresh_session(&extra_ignored).is_none(),
+                "must ignore preexisting token"
+            );
+
+            let bg_flush =
+                crypto::build_cookies_dat_from_roblosecurity("background_running_alt_token")
+                    .unwrap();
+            std::fs::write(&cookie_file, &bg_flush).unwrap();
+            assert!(
+                guard.capture_fresh_session(&extra_ignored).is_none(),
+                "must ignore background running alt token"
+            );
+
+            // Genuine new login token -> accepted!
             let new_login =
                 crypto::build_cookies_dat_from_roblosecurity("sample_session_captured").unwrap();
             std::fs::write(&cookie_file, &new_login).unwrap();
 
-            let (captured_json, captured_tok) = guard.capture_current().expect("must capture");
+            let (captured_json, captured_tok) = guard
+                .capture_fresh_session(&extra_ignored)
+                .expect("must capture genuinely new session");
             assert_eq!(captured_tok, "sample_session_captured");
             assert_eq!(captured_json, new_login);
         }
@@ -756,6 +887,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(restored_again, "sample_session_main");
+
+        // Startup orphan `.ds4nhold` recovery test
+        let hold = make_hold_path(&cookie_file);
+        std::fs::write(&hold, &original_json).unwrap();
+        std::fs::write(&cookie_file, &alt_json).unwrap();
+        assert!(restore_orphan_hold_file(&cookie_file));
+        assert!(!hold.exists());
+        let after_orphan = crypto::extract_roblosecurity_from_cookies_dat(
+            &std::fs::read_to_string(&cookie_file).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_orphan, "sample_session_main");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
