@@ -1,0 +1,43 @@
+[package]
+name = "roblox-account-manager-ds4n"
+version = "1.0.0"
+edition = "2021"
+authors = ["Ds4n (Cao Duc An)"]
+description = "Lightweight native Roblox Account Manager + Multi-Instance Launcher for Vietnam (no web login required) by Ds4n"
+license = "MIT"
+repository = "https://github.com/ducanx1406/Roblox-Account-Manager-Ds4n"
+
+[[bin]]
+name = "Roblox-Account-Manager-Ds4n"
+path = "src/main.rs"
+
+[lib]
+name = "ram_ds4n"
+path = "src/lib.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+base64 = "0.22"
+ureq = { version = "2.10", features = ["json"] }
+rfd = "0.15"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Dwm",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
