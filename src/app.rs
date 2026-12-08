@@ -1,13 +1,14 @@
 use crate::crypto;
 use crate::dialogs::{AddTab, ServerState};
 use crate::models::{
-    now_unix_secs, parse_place_and_job, Account, AccountStore, AppSettings, PlaceTarget,
+    build_follow_launch_arg, now_unix_secs, parse_place_and_job, Account, AccountStore,
+    AppSettings, PlaceTarget,
 };
 use crate::multi_instance::{self, MultiInstanceGuard, RobloxProcessInfo};
 use crate::roblox::{self, PublicServer};
 use crate::theme::{to_c32, ThemeConfig};
 use crate::{APP_CREDIT, APP_NAME, APP_VERSION};
-use eframe::egui::{self, Color32, RichText, Sense, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +19,7 @@ use std::time::{Duration, Instant};
 pub enum WorkerEvent {
     Log(String),
     Banner(String),
+    PlaceNameResolved(u64, String),
     AccountSessionCaptured {
         account_id: Option<String>,
         cookies_dat_json: String,
@@ -37,7 +39,6 @@ pub enum WorkerEvent {
     Finished(String),
 }
 
-/// Ensures `WorkerEvent::Finished` is always delivered even if a worker returns early or panics.
 struct WorkerFinishGuard {
     tx: mpsc::Sender<WorkerEvent>,
     ctx: egui::Context,
@@ -102,14 +103,20 @@ pub struct RamDs4nApp {
     pub pid_to_hwnd: HashMap<u32, isize>,
     last_proc_refresh: Instant,
     last_topmost_applied: Option<bool>,
+    last_dark_bar_applied: Option<bool>,
+    last_window_title: String,
 
-    // Selection & filtering
+    // Place name resolution
+    pub current_place_name: String,
+    last_queried_place_id: Option<u64>,
+    place_edit_changed_at: Option<Instant>,
+
+    // Selection & groups
     pub selected_ids: HashSet<String>,
     pub active_id: Option<String>,
-    pub search_query: String,
-    pub group_filter: String,
+    pub collapsed_groups: HashSet<String>,
 
-    // Right-panel inspector buffers
+    // Right-panel buffers & Account Utilities buffers
     pub edit_username: String,
     pub edit_password: String,
     pub show_edit_password: bool,
@@ -119,7 +126,7 @@ pub struct RamDs4nApp {
     pub move_group_modal: Option<(Vec<String>, String)>,
     pub confirm_remove_modal: Option<Vec<String>>,
 
-    // Dialog states
+    // Floating windows
     pub show_add_modal: bool,
     pub add_tab: AddTab,
     pub add_user: String,
@@ -130,8 +137,10 @@ pub struct RamDs4nApp {
     pub add_bulk_text: String,
     pub add_cookie_text: String,
 
+    pub show_account_utilities: bool,
+    pub show_account_control: bool,
     pub show_theme_editor: bool,
-    pub hex_inputs: [String; 12],
+    pub hex_inputs: [String; 15],
 
     pub show_server_list: bool,
     pub server_state: ServerState,
@@ -173,6 +182,17 @@ impl RamDs4nApp {
         let player_path = roblox::discover_player_exe(custom_p.as_deref());
         let (tx, rx) = mpsc::channel();
 
+        let initial_place_name = parse_place_and_job(&settings.saved_place_id, "")
+            .place_id
+            .and_then(|pid| {
+                settings
+                    .recent_games
+                    .iter()
+                    .find(|g| g.place_id == pid)
+                    .map(|g| g.name.clone())
+            })
+            .unwrap_or_else(|| "Current Place".into());
+
         let mut app = Self {
             egui_ctx: cc.egui_ctx.clone(),
             paths,
@@ -188,10 +208,14 @@ impl RamDs4nApp {
             pid_to_hwnd: HashMap::new(),
             last_proc_refresh: Instant::now() - Duration::from_secs(10),
             last_topmost_applied: None,
+            last_dark_bar_applied: None,
+            last_window_title: String::new(),
+            current_place_name: initial_place_name,
+            last_queried_place_id: None,
+            place_edit_changed_at: Some(Instant::now() - Duration::from_secs(1)),
             selected_ids: HashSet::new(),
             active_id: None,
-            search_query: String::new(),
-            group_filter: "ALL".into(),
+            collapsed_groups: HashSet::new(),
             edit_username: String::new(),
             edit_password: String::new(),
             show_edit_password: false,
@@ -209,6 +233,8 @@ impl RamDs4nApp {
             add_desc: String::new(),
             add_bulk_text: String::new(),
             add_cookie_text: String::new(),
+            show_account_utilities: false,
+            show_account_control: false,
             show_theme_editor: false,
             show_server_list: false,
             server_state: ServerState::Idle,
@@ -224,16 +250,16 @@ impl RamDs4nApp {
         };
 
         app.append_log(&format!(
-            "Khởi động {APP_NAME} v{APP_VERSION} • Credit: {APP_CREDIT} (0% Web Login - Tối ưu IP Việt Nam)."
+            "{APP_NAME} v{APP_VERSION} • cre: {APP_CREDIT} (Direct Roblox Client Edition)."
         ));
         if restored_orphan {
-            app.append_log("Đã tự động khôi phục phiên RobloxCookies.dat gốc từ lần thoát trước.");
+            app.append_log("Đã khôi phục phiên RobloxCookies.dat gốc từ lần chạy trước.");
         }
         app.try_enable_guard(false);
         if let Some(p) = &app.player_path {
-            app.append_log(&format!("Đã tìm thấy Roblox client: {}", p.display()));
+            app.append_log(&format!("Roblox client: {}", p.display()));
         } else {
-            app.append_log("Chưa tìm thấy RobloxPlayerBeta.exe. Hãy bấm chọn đường dẫn ở thanh dưới cùng.");
+            app.append_log("Chưa tìm thấy RobloxPlayerBeta.exe. Hãy chọn trong Cài đặt (⚙).");
         }
         if let Some(first) = app.store.accounts.first().cloned() {
             app.select_single_account(&first);
@@ -276,17 +302,17 @@ impl RamDs4nApp {
             let closed = multi_instance::stop_all_roblox();
             if closed > 0 {
                 self.append_log(&format!(
-                    "Đã đóng {closed} cửa sổ Roblox mở sẵn để giải phóng khóa đơn nhiệm."
+                    "Đã đóng {closed} cửa sổ Roblox mở trước để kích hoạt Multi-Instance."
                 ));
             }
         }
         match MultiInstanceGuard::acquire() {
             Ok(g) => {
                 self.guard = Some(g);
-                self.append_log("Multi-Instance Lock: BẬT (Mở không giới hạn cửa sổ Roblox).");
+                self.append_log("Multi-Instance Lock: ON.");
             }
             Err(e) => {
-                self.append_log(&format!("Chưa bật được khóa Multi-Instance: {e}"));
+                self.append_log(&format!("Multi-Instance Lock OFF: {e}"));
             }
         }
     }
@@ -300,7 +326,7 @@ impl RamDs4nApp {
         if let Some(g) = &self.guard {
             if !g.is_active() {
                 self.guard = None;
-                self.append_log("Cảnh báo: Khóa Multi-Instance bị nhả. Bấm 'Bật Khóa' trên thanh trạng thái.");
+                self.append_log("Khóa Multi-Instance bị nhả — bấm [Multi: OFF] để bật lại.");
             }
         }
     }
@@ -319,7 +345,10 @@ impl RamDs4nApp {
         self.edit_group = acc.group.clone();
         self.edit_description = acc.description.clone();
         if !acc.saved_place_id.is_empty() {
-            self.settings.saved_place_id = acc.saved_place_id.clone();
+            if self.settings.saved_place_id != acc.saved_place_id {
+                self.settings.saved_place_id = acc.saved_place_id.clone();
+                self.place_edit_changed_at = Some(Instant::now());
+            }
             self.settings.saved_job_id = acc.saved_job_id.clone();
         } else if !acc.saved_job_id.is_empty() {
             self.settings.saved_job_id = acc.saved_job_id.clone();
@@ -335,7 +364,6 @@ impl RamDs4nApp {
         self.edit_description.clear();
     }
 
-    /// Deduplicates an imported account by `user_id` or case-insensitive `username`, persists, and selects the real stored record.
     pub fn upsert_imported_account(&mut self, imported: Account) -> Account {
         let existing_idx = imported
             .user_id
@@ -404,49 +432,19 @@ impl RamDs4nApp {
         }
     }
 
-    pub fn visible_accounts(&self) -> Vec<Account> {
-        let q = self.search_query.trim().to_lowercase();
-        let mut list: Vec<Account> = self
-            .store
-            .accounts
-            .iter()
-            .filter(|a| {
-                if self.group_filter != "ALL" && a.group != self.group_filter {
-                    return false;
-                }
-                if q.is_empty() {
-                    return true;
-                }
-                a.username.to_lowercase().contains(&q)
-                    || a.alias.to_lowercase().contains(&q)
-                    || a.description.to_lowercase().contains(&q)
-                    || a.group.to_lowercase().contains(&q)
-            })
-            .cloned()
-            .collect();
-
+    pub fn ordered_accounts(&self) -> Vec<Account> {
+        let mut list = self.store.accounts.clone();
         if self.settings.show_groups {
             list.sort_by(|a, b| a.group.cmp(&b.group));
         }
         list
     }
 
-    pub fn all_groups(&self) -> Vec<String> {
-        let mut groups: Vec<String> = self
-            .store
-            .accounts
-            .iter()
-            .map(|a| {
-                if a.group.trim().is_empty() {
-                    "Default".to_string()
-                } else {
-                    a.group.clone()
-                }
-            })
-            .collect();
-        groups.sort();
-        groups.dedup();
-        groups
+    pub fn selected_accounts_list(&self) -> Vec<Account> {
+        self.ordered_accounts()
+            .into_iter()
+            .filter(|a| self.selected_ids.contains(&a.id))
+            .collect()
     }
 
     fn known_session_tokens(&self) -> HashSet<String> {
@@ -467,14 +465,39 @@ impl RamDs4nApp {
         self.worker_handle = Some(handle);
     }
 
+    fn maybe_query_place_name(&mut self) {
+        let Some(changed_at) = self.place_edit_changed_at else {
+            return;
+        };
+        if changed_at.elapsed() < Duration::from_millis(400) {
+            return;
+        }
+        self.place_edit_changed_at = None;
+        let Some(pid) = parse_place_and_job(&self.settings.saved_place_id, "").place_id else {
+            return;
+        };
+        if self.last_queried_place_id == Some(pid) {
+            return;
+        }
+        self.last_queried_place_id = Some(pid);
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            if let Some(name) = roblox::fetch_place_name(pid) {
+                let _ = tx.send(WorkerEvent::PlaceNameResolved(pid, name));
+                ctx.request_repaint();
+            }
+        });
+    }
+
     fn ensure_ready_for_launch(&mut self) -> Option<PathBuf> {
         if self.worker_busy {
-            self.append_log("Đang có tiến trình chạy. Hãy đợi hoặc bấm Dừng.");
+            self.append_log("Đang có tiến trình chạy. Hãy đợi hoặc bấm Stop.");
             return None;
         }
         self.try_enable_guard(self.running_procs.is_empty());
         if self.guard.is_none() {
-            self.append_log("Chưa giữ được khóa Multi-Instance! Hãy bấm 'Đóng Roblox & Bật Khóa' trước.");
+            self.append_log("Khóa Multi-Instance đang TẮT! Bấm nút [Multi: OFF] ở góc trên để bật khóa trước.");
             return None;
         }
         if self.player_path.is_none() {
@@ -482,7 +505,7 @@ impl RamDs4nApp {
             self.player_path = roblox::discover_player_exe(custom_p.as_deref());
         }
         let Some(exe) = self.player_path.clone() else {
-            self.append_log("Không tìm thấy RobloxPlayerBeta.exe! Hãy chọn đường dẫn thủ công.");
+            self.append_log("Không tìm thấy RobloxPlayerBeta.exe! Vui lòng chọn đường dẫn.");
             self.browse_player_exe();
             return self.player_path.clone();
         };
@@ -491,7 +514,7 @@ impl RamDs4nApp {
 
     pub fn launch_accounts(&mut self, accounts: Vec<Account>, join_place: bool) {
         if accounts.is_empty() {
-            self.append_log("Chưa có tài khoản nào được chọn để mở.");
+            self.append_log("Chưa chọn tài khoản nào!");
             return;
         }
         let Some(exe) = self.ensure_ready_for_launch() else {
@@ -500,16 +523,19 @@ impl RamDs4nApp {
 
         let global_target = if join_place {
             let t = parse_place_and_job(&self.settings.saved_place_id, &self.settings.saved_job_id);
-            if t.place_id.is_none() {
-                self.append_log("Place ID không hợp lệ! Vui lòng nhập số Place ID hoặc link game.");
+            let Some(pid) = t.place_id else {
+                self.append_log("Place ID không hợp lệ!");
                 return;
-            }
+            };
+            let pname = self.current_place_name.clone();
+            self.settings.record_recent_game(pid, &pname);
             self.save_settings();
             Some(t)
         } else {
             None
         };
 
+        let shuffle = self.settings.shuffle_job_id;
         self.worker_busy = true;
         self.cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel_flag.clone();
@@ -525,17 +551,17 @@ impl RamDs4nApp {
 
         let handle = std::thread::spawn(move || {
             let finish_guard =
-                WorkerFinishGuard::new(tx.clone(), ctx.clone(), "Đã kết thúc tiến trình mở Roblox.");
+                WorkerFinishGuard::new(tx.clone(), ctx.clone(), "Đã hoàn tất tiến trình mở Roblox.");
             let mut opened = 0usize;
 
             for (idx, acc) in accounts.into_iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
-                    let _ = tx.send(WorkerEvent::Log("Đã hủy chuỗi mở tài khoản theo yêu cầu.".into()));
+                    let _ = tx.send(WorkerEvent::Log("Đã hủy mở hàng loạt.".into()));
                     ctx.request_repaint();
                     break;
                 }
 
-                let per_acc_target: Option<PlaceTarget> = if join_place {
+                let mut per_acc_target: Option<PlaceTarget> = if join_place {
                     if !acc.saved_place_id.trim().is_empty() {
                         let custom_t = parse_place_and_job(&acc.saved_place_id, &acc.saved_job_id);
                         if custom_t.place_id.is_some() {
@@ -550,13 +576,30 @@ impl RamDs4nApp {
                     None
                 };
 
+                // Shuffle random server when enabled and no explicit Job ID / VIP code is set
+                if shuffle {
+                    if let Some(ref mut t) = per_acc_target {
+                        if t.job_id.is_none() && t.private_server_link_code.is_none() {
+                            if let Some(pid) = t.place_id {
+                                if let Ok(servers) = roblox::fetch_public_servers(pid) {
+                                    if !servers.is_empty() {
+                                        let pick =
+                                            (now_unix_secs() as usize + idx) % servers.len();
+                                        t.job_id = Some(servers[pick].id.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let label = if acc.username.is_empty() {
                     acc.alias.clone()
                 } else {
                     acc.username.clone()
                 };
                 let prefix = format!("[{}/{}] {}", idx + 1, total, label);
-                let _ = tx.send(WorkerEvent::Banner(format!("{prefix}: Đang khởi chạy Roblox...")));
+                let _ = tx.send(WorkerEvent::Banner(format!("{prefix}: Đang mở Roblox...")));
                 ctx.request_repaint();
 
                 let capture_wait = if acc.has_session() { 0 } else { 150 };
@@ -568,6 +611,7 @@ impl RamDs4nApp {
                     &exe,
                     Some(&acc),
                     per_acc_target.as_ref(),
+                    None,
                     &known_tokens,
                     auto_fill,
                     auto_fill_delay,
@@ -615,7 +659,7 @@ impl RamDs4nApp {
                             break;
                         }
                         let _ = tx.send(WorkerEvent::Banner(format!(
-                            "Đã mở {}/{} acc — chờ {sec_left}s trước khi mở acc tiếp theo...",
+                            "Đã mở {}/{} — chờ {sec_left}s...",
                             idx + 1,
                             total
                         )));
@@ -630,6 +674,132 @@ impl RamDs4nApp {
                 }
             }
             finish_guard.finish_with(format!("Hoàn tất mở {opened}/{total} cửa sổ Roblox."));
+        });
+        self.set_new_worker(handle);
+    }
+
+    pub fn follow_target_user(&mut self, accounts: Vec<Account>) {
+        let target_username = self.settings.saved_follow_user.trim().to_string();
+        if target_username.is_empty() {
+            self.append_log("Chưa nhập Username người chơi cần Follow!");
+            return;
+        }
+        if accounts.is_empty() {
+            self.append_log("Hãy chọn ít nhất 1 tài khoản để Follow!");
+            return;
+        }
+        let Some(exe) = self.ensure_ready_for_launch() else {
+            return;
+        };
+        self.save_settings();
+
+        self.worker_busy = true;
+        self.cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancel_flag.clone();
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let mut known_tokens = self.known_session_tokens();
+        let auth_cookie = accounts
+            .iter()
+            .find_map(|a| a.roblosecurity.clone())
+            .or_else(|| {
+                self.store
+                    .accounts
+                    .iter()
+                    .find_map(|a| a.roblosecurity.clone())
+            });
+        let auto_fill = self.settings.auto_fill_enabled;
+        let auto_fill_delay = self.settings.auto_fill_delay_ms;
+        let rel_x = self.settings.login_box_rel_x;
+        let rel_y = self.settings.login_box_rel_y;
+        let between_delay = self.settings.launch_delay_secs;
+
+        let handle = std::thread::spawn(move || {
+            let finish_guard =
+                WorkerFinishGuard::new(tx.clone(), ctx.clone(), "Đã kết thúc lệnh Follow.");
+            let _ = tx.send(WorkerEvent::Banner(format!(
+                "Đang tìm người chơi '{target_username}'..."
+            )));
+            ctx.request_repaint();
+
+            let target_uid = match roblox::resolve_username_to_id(&target_username) {
+                Ok(id) => id,
+                Err(e) => {
+                    finish_guard.finish_with(e);
+                    return;
+                }
+            };
+
+            let (p_place, p_job) =
+                roblox::fetch_user_presence(target_uid, auth_cookie.as_deref())
+                    .unwrap_or((None, None));
+            let follow_arg = build_follow_launch_arg(target_uid, p_place, p_job.as_deref());
+
+            let total = accounts.len();
+            let mut opened = 0usize;
+            for (idx, acc) in accounts.into_iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let tx_p = tx.clone();
+                let ctx_p = ctx.clone();
+                let label = acc.username.clone();
+                match roblox::launch_account_instance(
+                    &exe,
+                    Some(&acc),
+                    None,
+                    Some(&follow_arg),
+                    &known_tokens,
+                    auto_fill,
+                    auto_fill_delay,
+                    rel_x,
+                    rel_y,
+                    if acc.has_session() { 0 } else { 150 },
+                    &cancel,
+                    |step| {
+                        let _ = tx_p.send(WorkerEvent::Banner(format!(
+                            "[{}/{}] Follow -> {step}",
+                            idx + 1,
+                            total
+                        )));
+                        ctx_p.request_repaint();
+                    },
+                ) {
+                    Ok(outcome) => {
+                        if outcome.pid.is_some() {
+                            opened += 1;
+                        }
+                        let _ = tx.send(WorkerEvent::AccountLaunched {
+                            account_id: acc.id.clone(),
+                            username: label,
+                            pid: outcome.pid,
+                            hwnd: outcome.hwnd,
+                        });
+                        if let Some((cdat, tok)) = outcome.captured_session {
+                            known_tokens.insert(tok.clone());
+                            let _ = tx.send(WorkerEvent::AccountSessionCaptured {
+                                account_id: Some(acc.id.clone()),
+                                cookies_dat_json: cdat,
+                                roblosecurity: tok,
+                                resolved_user: outcome.resolved_user,
+                                resolved_from_api: outcome.resolved_from_api,
+                                pid: outcome.pid,
+                            });
+                        }
+                        ctx.request_repaint();
+                    }
+                    Err(e) => {
+                        let _ = tx.send(WorkerEvent::Log(format!("Follow lỗi: {e}")));
+                        ctx.request_repaint();
+                    }
+                }
+                if idx + 1 < total && !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_secs(between_delay));
+                }
+            }
+            finish_guard.finish_with(format!(
+                "Đã mở {opened}/{total} acc Follow '{target_username}'."
+            ));
         });
         self.set_new_worker(handle);
     }
@@ -649,10 +819,10 @@ impl RamDs4nApp {
             let finish_guard = WorkerFinishGuard::new(
                 tx.clone(),
                 ctx.clone(),
-                "Đã kết thúc chế độ mở cửa sổ Roblox trắng.",
+                "Đã kết thúc mở cửa sổ Roblox trắng.",
             );
             let _ = tx.send(WorkerEvent::Banner(
-                "Đang mở cửa sổ Roblox trắng để bạn đăng nhập...".into(),
+                "Đang mở Roblox trắng để đăng nhập...".into(),
             ));
             ctx.request_repaint();
 
@@ -660,6 +830,7 @@ impl RamDs4nApp {
             let ctx_p = ctx.clone();
             match roblox::launch_account_instance(
                 &exe,
+                None,
                 None,
                 None,
                 &known_tokens,
@@ -686,16 +857,15 @@ impl RamDs4nApp {
                         });
                         ctx.request_repaint();
                         finish_guard.finish_with(
-                            "Đã bắt và lưu phiên tài khoản từ cửa sổ Roblox thành công!".into(),
+                            "Đã bắt và lưu phiên tài khoản từ cửa sổ Roblox!".into(),
                         );
                     } else {
-                        finish_guard.finish_with(
-                            "Đã mở cửa sổ Roblox trắng (chưa ghi nhận đăng nhập mới).".into(),
-                        );
+                        finish_guard
+                            .finish_with("Đã mở cửa sổ Roblox trắng.".into());
                     }
                 }
                 Err(e) => {
-                    finish_guard.finish_with(format!("Không mở được cửa sổ Roblox: {e}"));
+                    finish_guard.finish_with(format!("Lỗi mở Roblox: {e}"));
                 }
             }
         });
@@ -704,17 +874,17 @@ impl RamDs4nApp {
 
     pub fn request_local_account_import(&mut self) {
         if self.worker_busy {
-            self.append_log("Hãy đợi tác vụ hiện tại hoàn tất trước khi hút tài khoản từ máy.");
+            self.append_log("Đang có tác vụ chạy, vui lòng đợi.");
             return;
         }
         self.worker_busy = true;
-        self.worker_banner = "Đang đọc phiên tài khoản Roblox trên máy...".into();
+        self.worker_banner = "Đang đọc phiên Roblox trên máy...".into();
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
 
         let handle = std::thread::spawn(move || {
             let finish_guard =
-                WorkerFinishGuard::new(tx.clone(), ctx.clone(), "Đã hoàn tất kiểm tra phiên trên máy.");
+                WorkerFinishGuard::new(tx.clone(), ctx.clone(), "Đã kiểm tra phiên trên máy.");
             match roblox::import_current_local_account() {
                 Ok(acc) => {
                     let uname = acc.username.clone();
@@ -724,9 +894,7 @@ impl RamDs4nApp {
                         "Đã hút tài khoản '{uname}' đang đăng nhập sẵn trên máy!"
                     ));
                 }
-                Err(e) => {
-                    finish_guard.finish_with(e);
-                }
+                Err(e) => finish_guard.finish_with(e),
             }
         });
         self.set_new_worker(handle);
@@ -758,7 +926,7 @@ impl RamDs4nApp {
                     break;
                 }
                 let _ = tx.send(WorkerEvent::Banner(format!(
-                    "Đang xác thực cookie [{}/{}]...",
+                    "Đang kiểm tra cookie [{}/{}]...",
                     i + 1,
                     total
                 )));
@@ -785,18 +953,18 @@ impl RamDs4nApp {
                 ctx.request_repaint();
                 ok_count += 1;
             }
-            finish_guard.finish_with(format!("Đã nhập thành công {ok_count}/{total} cookie."));
+            finish_guard.finish_with(format!("Đã nhập {ok_count}/{total} cookie."));
         });
         self.set_new_worker(handle);
     }
 
     pub fn trigger_manual_autofill_on_running(&mut self, acc: &Account) {
         if self.worker_busy {
-            self.append_log("Đang có tác vụ tự động chạy, vui lòng đợi hoặc bấm Dừng trước.");
+            self.append_log("Đang có tiến trình chạy, vui lòng đợi.");
             return;
         }
         if acc.username.is_empty() {
-            self.append_log("Tài khoản này chưa có Username để tự động gõ.");
+            self.append_log("Tài khoản chưa có Username.");
             return;
         }
         let target_hwnd = self
@@ -816,7 +984,7 @@ impl RamDs4nApp {
             });
 
         let Some(hwnd) = target_hwnd else {
-            self.append_log("Không tìm thấy cửa sổ Roblox nào đang mở để điền User:Pass.");
+            self.append_log("Không tìm thấy cửa sổ Roblox đang mở.");
             return;
         };
 
@@ -829,12 +997,10 @@ impl RamDs4nApp {
         std::thread::spawn(move || {
             match roblox::fill_login_fields(hwnd, &u, &p, rx, ry) {
                 Ok(()) => {
-                    let _ = tx.send(WorkerEvent::Log(format!(
-                        "Đã gõ User:Pass của '{u}' vào cửa sổ Roblox."
-                    )));
+                    let _ = tx.send(WorkerEvent::Log(format!("Đã điền User:Pass cho '{u}'.")));
                 }
                 Err(e) => {
-                    let _ = tx.send(WorkerEvent::Log(format!("Gõ User:Pass: {e}")));
+                    let _ = tx.send(WorkerEvent::Log(format!("Auto-Fill: {e}")));
                 }
             }
             ctx.request_repaint();
@@ -862,6 +1028,12 @@ impl RamDs4nApp {
             match ev {
                 WorkerEvent::Log(m) => self.append_log(&m),
                 WorkerEvent::Banner(b) => self.worker_banner = b,
+                WorkerEvent::PlaceNameResolved(pid, name) => {
+                    if parse_place_and_job(&self.settings.saved_place_id, "").place_id == Some(pid)
+                    {
+                        self.current_place_name = name;
+                    }
+                }
                 WorkerEvent::AccountImported(acc) => {
                     self.upsert_imported_account(acc);
                 }
@@ -881,13 +1053,11 @@ impl RamDs4nApp {
                     }
                     if let Some(p) = pid {
                         self.pid_to_account
-                            .insert(p, (account_id.clone(), username.clone()));
+                            .insert(p, (account_id, username.clone()));
                         if let Some(h) = hwnd {
                             self.pid_to_hwnd.insert(p, h);
                         }
-                        self.append_log(&format!("Đã mở Roblox cho '{username}' (PID {p})."));
-                    } else {
-                        self.append_log(&format!("Đã phát lệnh mở Roblox cho '{username}'."));
+                        self.append_log(&format!("Đã mở '{username}' (PID {p})."));
                     }
                     self.save_accounts();
                     self.refresh_processes();
@@ -918,7 +1088,6 @@ impl RamDs4nApp {
 
                     let final_acc = if let Some(idx) = target_idx {
                         let a = &mut self.store.accounts[idx];
-                        // Only overwrite an existing username when verified directly by users.roblox.com API or previously empty
                         if !uname.is_empty() && (resolved_from_api || a.username.is_empty()) {
                             a.username = uname;
                         }
@@ -960,7 +1129,7 @@ impl RamDs4nApp {
                     self.save_accounts();
                     self.select_single_account(&final_acc);
                     self.append_log(&format!(
-                        "Đã lưu phiên đăng nhập cho '{}' — từ lần sau mở thẳng không cần gõ mật khẩu!",
+                        "Đã lưu phiên cho '{}' — từ lần sau mở thẳng không cần gõ mật khẩu!",
                         final_acc.username
                     ));
                 }
@@ -982,14 +1151,31 @@ impl RamDs4nApp {
 impl eframe::App for RamDs4nApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_events();
+        self.maybe_query_place_name();
 
         if self.theme_dirty {
             self.theme.apply_to_ctx(ctx);
             let _ = self.theme.save_to(&self.paths.theme_file);
+            self.last_dark_bar_applied = None;
             self.theme_dirty = false;
         }
 
-        // Suspend AlwaysOnTop while a launch/autofill worker is running so our window never covers the Roblox login screen
+        if self.last_dark_bar_applied != Some(self.theme.dark_top_bar) {
+            roblox::apply_process_dark_titlebar(self.theme.dark_top_bar);
+            self.last_dark_bar_applied = Some(self.theme.dark_top_bar);
+        }
+
+        // Keep window title clean & show live worker status without deforming the compact RAM form!
+        let desired_title = if self.worker_busy && !self.worker_banner.is_empty() {
+            format!("{APP_NAME} • cre: {APP_CREDIT} — {}", self.worker_banner)
+        } else {
+            format!("{APP_NAME} • cre: {APP_CREDIT}")
+        };
+        if self.last_window_title != desired_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title.clone()));
+            self.last_window_title = desired_title;
+        }
+
         let desired_topmost = self.settings.keep_on_top && !self.worker_busy;
         if self.last_topmost_applied != Some(desired_topmost) {
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if desired_topmost {
@@ -1004,265 +1190,64 @@ impl eframe::App for RamDs4nApp {
             self.refresh_processes();
             self.last_proc_refresh = Instant::now();
         }
-        if self.worker_busy {
+        if self.worker_busy || self.place_edit_changed_at.is_some() {
             ctx.request_repaint_after(Duration::from_millis(120));
         } else {
             ctx.request_repaint_after(Duration::from_millis(1500));
         }
 
-        let accent = to_c32(self.theme.accent);
-        let muted = to_c32(self.theme.text_muted);
-        let panel_bg = to_c32(self.theme.panel_bg);
-        let border = to_c32(self.theme.border_color);
-
-        // 1. TOP HEADER BAR
-        egui::TopBottomPanel::top("top_header")
-            .frame(
-                egui::Frame::NONE
-                    .fill(panel_bg)
-                    .inner_margin(egui::Margin::symmetric(14, 10))
-                    .stroke(Stroke::new(1.0_f32, border)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(APP_NAME)
-                            .size(19.0)
-                            .strong()
-                            .color(to_c32(self.theme.text_primary)),
-                    );
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(
-                            self.theme.accent[0],
-                            self.theme.accent[1],
-                            self.theme.accent[2],
-                            45,
-                        ))
-                        .stroke(Stroke::new(1.0_f32, accent))
-                        .corner_radius(egui::CornerRadius::same(12))
-                        .inner_margin(egui::Margin::symmetric(9, 3))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("by {APP_CREDIT} • v{APP_VERSION}"))
-                                    .size(12.0)
-                                    .strong()
-                                    .color(accent),
-                            );
-                        });
-
-                    ui.separator();
-
-                    let lock_on = self.guard.as_ref().is_some_and(|g| g.is_active());
-                    let lock_color = if lock_on {
-                        Color32::from_rgb(64, 212, 136)
-                    } else {
-                        Color32::from_rgb(245, 98, 108)
-                    };
-                    ui.label(
-                        RichText::new(if lock_on {
-                            "● Multi-Instance: BẬT"
-                        } else {
-                            "● Multi-Instance: TẮT"
-                        })
-                        .strong()
-                        .color(lock_color),
-                    );
-                    if !lock_on
-                        && ui
-                            .button("🔓 Đóng Roblox & Bật Khóa")
-                            .on_hover_text(
-                                "Đóng cửa sổ Roblox mở trước đó để chiếm khóa mở đa cửa sổ",
-                            )
-                            .clicked()
-                    {
-                        self.try_enable_guard(true);
-                        self.refresh_processes();
-                    }
-
-                    ui.label(
-                        RichText::new(format!(
-                            "| Đang chạy: {} cửa sổ",
-                            self.running_procs.len()
-                        ))
-                        .color(muted),
-                    );
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("ℹ Ds4n").clicked() {
-                            self.show_about = true;
-                        }
-                        if ui.button("⚙ Cài đặt").clicked() {
-                            self.show_settings = !self.show_settings;
-                        }
-                        if ui.button("🎨 Custom Theme").clicked() {
-                            self.show_theme_editor = !self.show_theme_editor;
-                        }
-                        if ui.button("🌐 Server List").clicked() {
-                            self.show_server_list = true;
-                            if matches!(self.server_state, ServerState::Idle) {
-                                self.request_public_servers();
-                            }
-                        }
-                    });
-                });
-
-                if self.worker_busy {
-                    ui.add_space(6.0);
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(
-                            self.theme.accent[0],
-                            self.theme.accent[1],
-                            self.theme.accent[2],
-                            30,
-                        ))
-                        .stroke(Stroke::new(1.0_f32, accent))
-                        .corner_radius(egui::CornerRadius::same(6))
-                        .inner_margin(egui::Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(RichText::new(&self.worker_banner).strong());
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .button(
-                                                RichText::new("⏹ Dừng")
-                                                    .color(Color32::from_rgb(255, 110, 110))
-                                                    .strong(),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.cancel_flag.store(true, Ordering::SeqCst);
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                }
-            });
-
-        // 2. BOTTOM FOOTER BAR
-        egui::TopBottomPanel::bottom("bottom_footer")
-            .frame(
-                egui::Frame::NONE
-                    .fill(panel_bg)
-                    .inner_margin(egui::Margin::symmetric(14, 6))
-                    .stroke(Stroke::new(1.0_f32, border)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let path_txt = match &self.player_path {
-                        Some(p) => format!("📂 Roblox Client: {}", p.display()),
-                        None => "⚠ Chưa tìm thấy RobloxPlayerBeta.exe (Bấm để chọn)".into(),
-                    };
-                    if ui
-                        .link(RichText::new(path_txt).size(11.5).color(muted))
-                        .on_hover_text("Bấm để chọn file RobloxPlayerBeta.exe khác")
-                        .clicked()
-                    {
-                        self.browse_player_exe();
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Roblox Account Manager Edition • Developed by {APP_CREDIT} • VN Direct Client Login"
-                            ))
-                            .size(11.5)
-                            .color(muted),
-                        );
-                    });
-                });
-            });
-
-        // 3. RIGHT COLUMN
-        egui::SidePanel::right("right_controls_panel")
-            .default_width(420.0)
-            .min_width(360.0)
-            .max_width(540.0)
+        // RIGHT FIXED COLUMN (274px — exact classic RAM right-side control grid)
+        egui::SidePanel::right("ram_classic_right_panel")
+            .resizable(false)
+            .exact_width(284.0)
             .frame(
                 egui::Frame::NONE
                     .fill(to_c32(self.theme.window_bg))
-                    .inner_margin(egui::Margin::same(12)),
+                    .inner_margin(egui::Margin {
+                        left: 4,
+                        right: 10,
+                        top: 8,
+                        bottom: 8,
+                    }),
             )
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.render_right_panel(ui);
-                });
+                self.render_classic_right_column(ui);
             });
 
-        // 4. LEFT / CENTRAL COLUMN
+        // LEFT CENTRAL PANEL (AccountsView + Bottom Bar — exact classic RAM left side)
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
                     .fill(to_c32(self.theme.window_bg))
-                    .inner_margin(egui::Margin::same(12)),
+                    .inner_margin(egui::Margin {
+                        left: 10,
+                        right: 4,
+                        top: 10,
+                        bottom: 8,
+                    }),
             )
             .show(ctx, |ui| {
-                self.render_left_accounts_panel(ui);
+                self.render_classic_left_column(ui);
             });
 
-        // 5. FLOATING DIALOGS
         super::dialogs::render_all_dialogs(self, ctx);
     }
 }
 
 impl RamDs4nApp {
-    fn render_left_accounts_panel(&mut self, ui: &mut egui::Ui) {
-        let accent = to_c32(self.theme.accent);
-        let muted = to_c32(self.theme.text_muted);
+    fn render_classic_left_column(&mut self, ui: &mut egui::Ui) {
         let acc_bg = to_c32(self.theme.account_bg);
         let acc_fg = to_c32(self.theme.account_fg);
-        let inp_fg = to_c32(self.theme.input_fg);
+        let hdr_bg = to_c32(self.theme.header_bg);
+        let hdr_fg = to_c32(self.theme.header_fg);
+        let grp_col = to_c32(self.theme.group_header_color);
+        let accent = to_c32(self.theme.accent);
         let border = to_c32(self.theme.border_color);
+        let radius = CornerRadius::same(self.theme.corner_radius);
 
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search_query)
-                    .text_color(inp_fg)
-                    .hint_text("🔍 Tìm tài khoản, alias, ghi chú...")
-                    .desired_width(210.0),
-            );
-
-            let groups = self.all_groups();
-            egui::ComboBox::from_id_salt("group_filter_combo")
-                .selected_text(if self.group_filter == "ALL" {
-                    "📁 Tất cả nhóm".to_string()
-                } else {
-                    format!("📁 {}", self.group_filter)
-                })
-                .width(135.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.group_filter, "ALL".into(), "Tất cả nhóm");
-                    for g in groups {
-                        ui.selectable_value(&mut self.group_filter, g.clone(), g);
-                    }
-                });
-
-            let visible = self.visible_accounts();
-            if ui.small_button("Chọn hết").clicked() {
-                for a in &visible {
-                    self.selected_ids.insert(a.id.clone());
-                }
-            }
-            if ui.small_button("Bỏ chọn").clicked() {
-                self.selected_ids.clear();
-            }
-            ui.label(
-                RichText::new(format!(
-                    "({}/{} acc)",
-                    self.selected_ids.len(),
-                    self.store.accounts.len()
-                ))
-                .size(12.0)
-                .color(muted),
-            );
-        });
-
-        ui.add_space(6.0);
-
-        let table_height = (ui.available_height() - 98.0).max(160.0);
-        let visible_accounts = self.visible_accounts();
+        // Reserve 29px at bottom for `[Add Account ▾] [Remove] [ ] Hide Usernames [Launch Roblox ▾] [Launch All]`
+        let list_height = (ui.available_height() - 31.0).max(120.0);
+        let ordered = self.ordered_accounts();
 
         let mut acc_running_pid: HashMap<String, u32> = HashMap::new();
         for (pid, (aid, _)) in &self.pid_to_account {
@@ -1272,112 +1257,219 @@ impl RamDs4nApp {
         let mut action_to_launch: Option<(Vec<Account>, bool)> = None;
         let mut action_relogin_id: Option<String> = None;
         let mut action_autofill_acc: Option<Account> = None;
+        let mut action_sort_alpha = false;
 
+        // Keyboard Ctrl+A inside list selects all accounts
+        if ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::A))
+            && !ui.ctx().wants_keyboard_input()
+        {
+            for a in &ordered {
+                self.selected_ids.insert(a.id.clone());
+            }
+        }
+
+        // ACCOUNTS LIST BOX (exact look of screenshot!)
         egui::Frame::NONE
             .fill(acc_bg)
-            .stroke(Stroke::new(1.0_f32, border))
-            .corner_radius(egui::CornerRadius::same(self.theme.corner_radius))
-            .inner_margin(egui::Margin::same(6))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(105, 105, 105)))
+            .corner_radius(radius)
+            .inner_margin(egui::Margin::ZERO)
             .show(ui, |ui| {
-                ui.set_min_height(table_height);
-                ui.set_max_height(table_height);
+                ui.set_min_height(list_height);
+                ui.set_max_height(list_height);
+                ui.set_width(ui.available_width());
 
-                ui.horizontal(|ui| {
-                    ui.add_space(26.0);
-                    ui.label(RichText::new("Tên tài khoản").strong().size(12.0).color(muted));
-                    ui.add_space(65.0);
-                    ui.label(RichText::new("Alias").strong().size(12.0).color(muted));
-                    ui.add_space(65.0);
-                    ui.label(RichText::new("Trạng thái").strong().size(12.0).color(muted));
-                    ui.add_space(45.0);
-                    ui.label(RichText::new("Mô tả / Ghi chú").strong().size(12.0).color(muted));
-                });
-                ui.separator();
+                // White Header Strip: `Username | Alias | Description`
+                if self.theme.show_headers {
+                    let col_u = if self.settings.hide_usernames { 80.0 } else { 130.0 };
+                    let col_a = 115.0;
 
-                egui::ScrollArea::vertical()
-                    .id_salt("accounts_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if visible_accounts.is_empty() {
-                            ui.add_space(36.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    RichText::new("Chưa có tài khoản nào trong danh sách.")
-                                        .size(14.5)
-                                        .color(muted),
-                                );
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(
-                                        "Bấm '➕ Thêm Acc' bên dưới để nhập User:Pass, hút Acc đang mở trên máy hoặc mở Roblox trắng đăng nhập (Không dùng Web!).",
+                    egui::Frame::NONE
+                        .fill(hdr_bg)
+                        .inner_margin(egui::Margin::symmetric(6, 3))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.add_sized(
+                                    [col_u, 16.0],
+                                    egui::Label::new(
+                                        RichText::new("Username").size(12.0).color(hdr_fg),
                                     )
-                                    .size(12.0)
-                                    .color(muted),
+                                    .truncate(),
+                                );
+                                draw_header_divider(ui);
+                                ui.add_space(6.0);
+                                ui.add_sized(
+                                    [col_a - 6.0, 16.0],
+                                    egui::Label::new(
+                                        RichText::new("Alias").size(12.0).color(hdr_fg),
+                                    )
+                                    .truncate(),
+                                );
+                                draw_header_divider(ui);
+                                ui.add_space(6.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("Description").size(12.0).color(hdr_fg),
+                                    )
+                                    .truncate(),
                                 );
                             });
-                            return;
-                        }
+                        });
+                }
 
+                // Scrollable Account Rows + Group Dividers
+                egui::ScrollArea::vertical()
+                    .id_salt("classic_accounts_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(2.0);
                         if self.settings.show_groups {
                             let mut grouped: BTreeMap<String, Vec<Account>> = BTreeMap::new();
-                            for acc in visible_accounts {
-                                grouped.entry(acc.group.clone()).or_default().push(acc);
+                            if ordered.is_empty() {
+                                // Show empty `Default ──────── ^` group header just like fresh RAM!
+                                grouped.insert("Default".into(), Vec::new());
+                            } else {
+                                for acc in &ordered {
+                                    grouped.entry(acc.group.clone()).or_default().push(acc.clone());
+                                }
                             }
-                            for (_raw_key, items) in grouped {
+
+                            for (raw_group, items) in grouped {
                                 let title = items
                                     .first()
                                     .map(|a| a.display_group_title().to_string())
-                                    .unwrap_or_else(|| "Default".into());
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("▾ {title} ({})", items.len()))
-                                            .strong()
-                                            .size(12.0)
-                                            .color(accent),
-                                    );
+                                    .unwrap_or_else(|| raw_group.clone());
+                                let collapsed = self.collapsed_groups.contains(&raw_group);
+
+                                // Classic RAM collapsible blue group header: `Default ────────── ^`
+                                let grp_resp = egui::Frame::NONE
+                                    .inner_margin(egui::Margin::symmetric(8, 3))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&title).size(12.5).color(grp_col),
+                                            );
+                                            let avail = (ui.available_width() - 18.0).max(10.0);
+                                            let (line_rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(avail, 12.0),
+                                                Sense::hover(),
+                                            );
+                                            let y = line_rect.center().y;
+                                            ui.painter().line_segment(
+                                                [
+                                                    egui::pos2(line_rect.left() + 4.0, y),
+                                                    egui::pos2(line_rect.right() - 4.0, y),
+                                                ],
+                                                Stroke::new(
+                                                    1.0_f32,
+                                                    Color32::from_rgba_unmultiplied(
+                                                        grp_col.r(),
+                                                        grp_col.g(),
+                                                        grp_col.b(),
+                                                        90,
+                                                    ),
+                                                ),
+                                            );
+                                            ui.label(
+                                                RichText::new(if collapsed { "v" } else { "^" })
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(grp_col),
+                                            );
+                                        });
+                                    })
+                                    .response
+                                    .interact(Sense::click());
+
+                                if grp_resp.clicked() {
+                                    if collapsed {
+                                        self.collapsed_groups.remove(&raw_group);
+                                    } else {
+                                        self.collapsed_groups.insert(raw_group.clone());
+                                    }
+                                }
+                                grp_resp.context_menu(|ui| {
                                     if ui
                                         .add_enabled(
-                                            !self.worker_busy,
-                                            egui::Button::new("Mở nhóm này").small(),
+                                            !self.worker_busy && !items.is_empty(),
+                                            egui::Button::new(format!(
+                                                "Launch Group '{title}' ({})",
+                                                items.len()
+                                            )),
                                         )
                                         .clicked()
                                     {
                                         action_to_launch = Some((items.clone(), false));
+                                        ui.close_menu();
                                     }
                                 });
-                                for acc in items {
-                                    self.render_account_row(
-                                        ui,
-                                        &acc,
-                                        acc_fg,
-                                        accent,
-                                        muted,
-                                        acc_running_pid.get(&acc.id).copied(),
-                                        &mut action_to_launch,
-                                        &mut action_relogin_id,
-                                        &mut action_autofill_acc,
-                                    );
+
+                                if !collapsed {
+                                    for acc in items {
+                                        self.render_classic_account_row(
+                                            ui,
+                                            &acc,
+                                            &ordered,
+                                            acc_fg,
+                                            accent,
+                                            acc_running_pid.get(&acc.id).copied(),
+                                            &mut action_to_launch,
+                                            &mut action_relogin_id,
+                                            &mut action_autofill_acc,
+                                            &mut action_sort_alpha,
+                                        );
+                                    }
                                 }
                             }
                         } else {
-                            for acc in visible_accounts {
-                                self.render_account_row(
+                            for acc in &ordered {
+                                self.render_classic_account_row(
                                     ui,
-                                    &acc,
+                                    acc,
+                                    &ordered,
                                     acc_fg,
                                     accent,
-                                    muted,
                                     acc_running_pid.get(&acc.id).copied(),
                                     &mut action_to_launch,
                                     &mut action_relogin_id,
                                     &mut action_autofill_acc,
+                                    &mut action_sort_alpha,
                                 );
                             }
                         }
+
+                        // Empty background right-click menu
+                        let rem = ui.available_height().max(24.0);
+                        let (_, bg_resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), rem),
+                            Sense::click(),
+                        );
+                        bg_resp.context_menu(|ui| {
+                            if ui.button("Add Account...").clicked() {
+                                self.show_add_modal = true;
+                                ui.close_menu();
+                            }
+                            if ui.button("Import Current PC Roblox Session").clicked() {
+                                self.request_local_account_import();
+                                ui.close_menu();
+                            }
+                            if ui.button("Toggle Groups").clicked() {
+                                self.settings.show_groups = !self.settings.show_groups;
+                                self.save_settings();
+                                ui.close_menu();
+                            }
+                        });
                     });
             });
 
+        if action_sort_alpha {
+            self.store
+                .accounts
+                .sort_by_key(|a| a.username.to_lowercase());
+            self.save_accounts();
+        }
         if let Some((accs, join_place)) = action_to_launch {
             self.launch_accounts(accs, join_place);
         }
@@ -1388,195 +1480,215 @@ impl RamDs4nApp {
             self.trigger_manual_autofill_on_running(&af_acc);
         }
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
+        // BOTTOM-LEFT ACTION BAR (exact match to `[Add Account ▾] [Remove] [ ] Hide Usernames [Launch Roblox ▾] [Launch All]`)
         ui.horizontal(|ui| {
-            if ui
-                .button(RichText::new("➕ Thêm Acc").strong())
-                .on_hover_text(
-                    "Thêm tài khoản bằng User:Pass, hàng loạt, hoặc mở App Roblox (Không qua Web)",
-                )
-                .clicked()
-            {
+            ui.spacing_mut().item_spacing.x = 5.0;
+
+            // 1. Split button: `[ Add Account | ▾ ]`
+            let add_split = render_split_button(ui, "Add Account", 76.0, 18.0, 23.0, border);
+            if add_split.0.clicked() {
                 self.show_add_modal = true;
             }
+            open_dropdown_menu(ui, "add_acc_dropdown", &add_split.1, |ui| {
+                if ui.button("Manual Login (Open Roblox App)").clicked() {
+                    self.launch_blank_and_capture(None);
+                }
+                if ui.button("User:Pass").clicked() {
+                    self.add_tab = AddTab::SingleUserPass;
+                    self.show_add_modal = true;
+                }
+                if ui.button("Bulk User:Pass").clicked() {
+                    self.add_tab = AddTab::BulkUserPass;
+                    self.show_add_modal = true;
+                }
+                if ui.button("Import Current PC Session").clicked() {
+                    self.request_local_account_import();
+                }
+                if ui.button("Cookie(s)").clicked() {
+                    self.add_tab = AddTab::LocalOrCookie;
+                    self.show_add_modal = true;
+                }
+            });
 
+            // 2. `[ Remove ]`
             if ui
-                .add_enabled(!self.selected_ids.is_empty(), egui::Button::new("🗑 Xóa"))
+                .add_sized(
+                    [82.0, 23.0],
+                    egui::Button::new("Remove"),
+                )
                 .clicked()
+                && !self.selected_ids.is_empty()
             {
                 let ids: Vec<String> = self.selected_ids.iter().cloned().collect();
                 self.confirm_remove_modal = Some(ids);
             }
 
+            // 3. `[ ] Hide Usernames`
             if ui
-                .add_enabled(
-                    !self.worker_busy,
-                    egui::Button::new("⚡ Hút Acc Trên Máy"),
-                )
-                .on_hover_text(
-                    "Lấy ngay phiên tài khoản đang đăng nhập sẵn trong App Roblox trên máy bạn",
-                )
-                .clicked()
-            {
-                self.request_local_account_import();
-            }
-
-            if ui
-                .checkbox(&mut self.settings.hide_usernames, "Ẩn tên")
+                .checkbox(&mut self.settings.hide_usernames, "Hide Usernames")
                 .changed()
             {
                 self.save_settings();
             }
-            if ui
-                .checkbox(&mut self.settings.show_groups, "Chia nhóm")
-                .changed()
-            {
-                self.save_settings();
-            }
-        });
 
-        ui.add_space(6.0);
+            // Right-align `[ Launch Roblox ▾ ]` + `[ Launch All ]` to the right edge of AccountsView!
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
 
-        ui.horizontal(|ui| {
-            let selected_accs: Vec<Account> = self
-                .store
-                .accounts
-                .iter()
-                .filter(|a| self.selected_ids.contains(&a.id))
-                .cloned()
-                .collect();
-            let all_visible = self.visible_accounts();
+                // 5. `[ Launch All ]` (or `[ Stop ]` in red when worker is actively running!)
+                if self.worker_busy {
+                    if ui
+                        .add_sized(
+                            [74.0, 23.0],
+                            egui::Button::new(
+                                RichText::new("Stop")
+                                    .color(Color32::from_rgb(255, 110, 110))
+                                    .strong(),
+                            ),
+                        )
+                        .on_hover_text(&self.worker_banner)
+                        .clicked()
+                    {
+                        self.cancel_flag.store(true, Ordering::SeqCst);
+                    }
+                } else {
+                    let all_accs = self.ordered_accounts();
+                    if ui
+                        .add_enabled(
+                            !all_accs.is_empty(),
+                            egui::Button::new("Launch All").min_size(egui::vec2(74.0, 23.0)),
+                        )
+                        .on_hover_text(
+                            "Mở đồng loạt TẤT CẢ tài khoản trong danh sách qua MultiRoblox (Không dùng Web)",
+                        )
+                        .clicked()
+                    {
+                        self.launch_accounts(all_accs, false);
+                    }
+                }
 
-            if ui
-                .add_enabled(
-                    !self.worker_busy && !selected_accs.is_empty(),
-                    egui::Button::new(
-                        RichText::new(format!("▶ Mở Acc Đã Chọn ({})", selected_accs.len()))
-                            .strong()
-                            .size(13.5),
-                    )
-                    .min_size(egui::vec2(165.0, 34.0)),
-                )
-                .on_hover_text("Mở cửa sổ Roblox cho các tài khoản đã tích chọn")
-                .clicked()
-            {
-                self.launch_accounts(selected_accs, false);
-            }
-
-            let launch_all_btn = egui::Button::new(
-                RichText::new(format!("🚀 MỞ TẤT CẢ ACC ({})", all_visible.len()))
-                    .strong()
-                    .size(14.0)
-                    .color(Color32::WHITE),
-            )
-            .fill(accent)
-            .min_size(egui::vec2(195.0, 34.0));
-
-            if ui
-                .add_enabled(!self.worker_busy && !all_visible.is_empty(), launch_all_btn)
-                .on_hover_text(
-                    "Tự động mở lần lượt TẤT CẢ tài khoản trong danh sách sang từng cửa sổ Roblox riêng!",
-                )
-                .clicked()
-            {
-                self.launch_accounts(all_visible, false);
-            }
-
-            if ui
-                .add_enabled(
-                    !self.worker_busy,
-                    egui::Button::new(RichText::new("🪟 Mở Roblox Trắng").size(13.0))
-                        .min_size(egui::vec2(130.0, 34.0)),
-                )
-                .on_hover_text(
-                    "Mở 1 cửa sổ Roblox mới ở màn hình Login và tự bắt tài khoản khi đăng nhập xong",
-                )
-                .clicked()
-            {
-                self.launch_blank_and_capture(None);
-            }
+                // 4. Split button `[ Launch Roblox | ▾ ]` (replaces `Open Browser ▾`!)
+                let launch_split =
+                    render_split_button(ui, "Launch Roblox", 92.0, 18.0, 23.0, border);
+                if launch_split.0.clicked() && !self.worker_busy {
+                    let sel = self.selected_accounts_list();
+                    if sel.is_empty() {
+                        self.launch_blank_and_capture(None);
+                    } else {
+                        self.launch_accounts(sel, false);
+                    }
+                }
+                open_dropdown_menu(ui, "launch_rbx_dropdown", &launch_split.1, |ui| {
+                    let sel = self.selected_accounts_list();
+                    let all = self.ordered_accounts();
+                    if ui
+                        .add_enabled(
+                            !self.worker_busy && !sel.is_empty(),
+                            egui::Button::new(format!("Launch Selected ({})", sel.len())),
+                        )
+                        .clicked()
+                    {
+                        self.launch_accounts(sel, false);
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.worker_busy && !all.is_empty(),
+                            egui::Button::new(format!("Launch All Accounts ({})", all.len())),
+                        )
+                        .clicked()
+                    {
+                        self.launch_accounts(all.clone(), false);
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.worker_busy && !all.is_empty(),
+                            egui::Button::new("Join Server (All Accounts)"),
+                        )
+                        .clicked()
+                    {
+                        self.launch_accounts(all, true);
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.worker_busy,
+                            egui::Button::new("Launch Blank Instance (MultiRoblox)"),
+                        )
+                        .clicked()
+                    {
+                        self.launch_blank_and_capture(None);
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            !self.running_procs.is_empty(),
+                            egui::Button::new(format!(
+                                "Stop All Roblox ({})",
+                                self.running_procs.len()
+                            )),
+                        )
+                        .clicked()
+                    {
+                        self.cancel_flag.store(true, Ordering::SeqCst);
+                        let killed = multi_instance::stop_all_roblox();
+                        self.append_log(&format!("Stopped {killed} Roblox client(s)."));
+                        self.refresh_processes();
+                    }
+                });
+            });
         });
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_account_row(
+    fn render_classic_account_row(
         &mut self,
         ui: &mut egui::Ui,
         acc: &Account,
+        all_ordered: &[Account],
         acc_fg: Color32,
         accent: Color32,
-        muted: Color32,
         running_pid: Option<u32>,
         action_to_launch: &mut Option<(Vec<Account>, bool)>,
         action_relogin_id: &mut Option<String>,
         action_autofill_acc: &mut Option<Account>,
+        action_sort_alpha: &mut bool,
     ) {
         let is_selected = self.selected_ids.contains(&acc.id);
-        let is_active = self.active_id.as_deref() == Some(acc.id.as_str());
-
-        let row_bg = if is_active || is_selected {
-            Color32::from_rgba_unmultiplied(
-                self.theme.accent[0],
-                self.theme.accent[1],
-                self.theme.accent[2],
-                if is_active { 58 } else { 32 },
-            )
+        let row_bg = if is_selected {
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 205)
         } else {
             Color32::TRANSPARENT
         };
+        let text_col = if is_selected { Color32::WHITE } else { acc_fg };
 
-        let frame = egui::Frame::NONE
+        let col_u = if self.settings.hide_usernames { 80.0 } else { 130.0 };
+        let col_a = 115.0;
+
+        let resp = egui::Frame::NONE
             .fill(row_bg)
-            .corner_radius(egui::CornerRadius::same(4))
-            .inner_margin(egui::Margin::symmetric(6, 4));
-
-        let resp = frame
+            .inner_margin(egui::Margin::symmetric(8, 2))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let mut checked = is_selected;
-                    if ui.checkbox(&mut checked, "").changed() {
-                        if checked {
-                            self.selected_ids.insert(acc.id.clone());
-                            self.load_inspector_from(acc);
-                        } else {
-                            self.selected_ids.remove(&acc.id);
-                        }
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let mut uname = acc.masked_username(self.settings.hide_usernames);
+                    if running_pid.is_some() {
+                        uname = format!("● {uname}");
                     }
-
-                    let name_text = acc.masked_username(self.settings.hide_usernames);
                     ui.add_sized(
-                        [135.0, 18.0],
-                        egui::Label::new(RichText::new(name_text).color(acc_fg).strong())
+                        [col_u - 4.0, 16.0],
+                        egui::Label::new(RichText::new(uname).size(12.5).color(text_col))
                             .truncate(),
                     );
-
-                    let alias_txt = if acc.alias.is_empty() {
-                        "—"
-                    } else {
-                        acc.alias.as_str()
-                    };
                     ui.add_sized(
-                        [100.0, 18.0],
-                        egui::Label::new(RichText::new(alias_txt).color(accent)).truncate(),
-                    );
-
-                    let (badge_txt, badge_col) = if let Some(pid) = running_pid {
-                        (format!("🟢 PID {pid}"), Color32::from_rgb(72, 222, 142))
-                    } else if acc.has_session() {
-                        ("🔑 Sẵn phiên".to_string(), Color32::from_rgb(88, 182, 255))
-                    } else {
-                        ("⌨ User:Pass".to_string(), Color32::from_rgb(245, 184, 75))
-                    };
-                    ui.add_sized(
-                        [95.0, 18.0],
-                        egui::Label::new(RichText::new(badge_txt).size(11.5).color(badge_col))
+                        [col_a - 6.0, 16.0],
+                        egui::Label::new(RichText::new(&acc.alias).size(12.5).color(text_col))
                             .truncate(),
                     );
-
                     let desc_line = acc.description.lines().next().unwrap_or("");
                     ui.add(
-                        egui::Label::new(RichText::new(desc_line).size(12.0).color(muted))
+                        egui::Label::new(RichText::new(desc_line).size(12.5).color(text_col))
                             .truncate(),
                     );
                 });
@@ -1584,48 +1696,72 @@ impl RamDs4nApp {
             .response
             .interact(Sense::click());
 
+        let tip = match running_pid {
+            Some(pid) => format!("{} — Đang mở (PID {pid})", acc.username),
+            None if acc.has_session() => {
+                format!("{} — Đã lưu phiên (Mở thẳng không cần mật khẩu)", acc.username)
+            }
+            None => format!("{} — User:Pass (Lần đầu mở tự động điền & lưu phiên)", acc.username),
+        };
+        let resp = resp.on_hover_text(tip);
+
         if resp.clicked() {
-            if ui.input(|i| i.modifiers.ctrl) {
+            let modifiers = ui.input(|i| i.modifiers);
+            if modifiers.ctrl {
                 if is_selected {
                     self.selected_ids.remove(&acc.id);
                 } else {
                     self.selected_ids.insert(acc.id.clone());
                     self.load_inspector_from(acc);
                 }
+            } else if modifiers.shift {
+                if let Some(anchor_id) = self.active_id.clone() {
+                    let pos_a = all_ordered.iter().position(|x| x.id == anchor_id);
+                    let pos_b = all_ordered.iter().position(|x| x.id == acc.id);
+                    if let (Some(a), Some(b)) = (pos_a, pos_b) {
+                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                        self.selected_ids.clear();
+                        for item in &all_ordered[lo..=hi] {
+                            self.selected_ids.insert(item.id.clone());
+                        }
+                    }
+                } else {
+                    self.select_single_account(acc);
+                }
             } else {
                 self.select_single_account(acc);
             }
         }
+
         if resp.double_clicked() && !self.worker_busy {
             self.select_single_account(acc);
             *action_to_launch = Some((vec![acc.clone()], false));
         }
 
         resp.context_menu(|ui| {
-            ui.label(RichText::new(&acc.username).strong());
-            ui.separator();
+            if !is_selected {
+                self.select_single_account(acc);
+            }
+            let targets = self.selected_accounts_list();
             if ui
-                .add_enabled(!self.worker_busy, egui::Button::new("▶ Mở Roblox (Home)"))
+                .add_enabled(!self.worker_busy, egui::Button::new("Launch Roblox (App)"))
                 .clicked()
             {
-                *action_to_launch = Some((vec![acc.clone()], false));
+                *action_to_launch = Some((targets.clone(), false));
                 ui.close_menu();
             }
             if ui
-                .add_enabled(
-                    !self.worker_busy,
-                    egui::Button::new("🎮 Vào Place ID / Server hiện tại"),
-                )
+                .add_enabled(!self.worker_busy, egui::Button::new("Join Server"))
                 .clicked()
             {
-                *action_to_launch = Some((vec![acc.clone()], true));
+                *action_to_launch = Some((targets.clone(), true));
                 ui.close_menu();
             }
             if !acc.username.is_empty()
                 && ui
                     .add_enabled(
                         !self.worker_busy,
-                        egui::Button::new("⌨ Gõ User:Pass vào cửa sổ đang mở"),
+                        egui::Button::new("Auto-Fill User:Pass into Open Roblox"),
                     )
                     .clicked()
             {
@@ -1635,7 +1771,7 @@ impl RamDs4nApp {
             if ui
                 .add_enabled(
                     !self.worker_busy,
-                    egui::Button::new("🔄 Mở Roblox đăng nhập lại (Làm mới phiên)"),
+                    egui::Button::new("Re-login via Roblox (Refresh Session)"),
                 )
                 .clicked()
             {
@@ -1643,384 +1779,416 @@ impl RamDs4nApp {
                 ui.close_menu();
             }
             ui.separator();
-            if ui.button("📋 Sao chép Username").clicked() {
-                ui.ctx().copy_text(acc.username.clone());
+            if ui.button("Add Account").clicked() {
+                self.show_add_modal = true;
                 ui.close_menu();
             }
-            if !acc.password.is_empty() && ui.button("📋 Sao chép Password").clicked() {
-                ui.ctx().copy_text(acc.password.clone());
+            if ui.button("Remove Account").clicked() {
+                let ids: Vec<String> = self.selected_ids.iter().cloned().collect();
+                self.confirm_remove_modal = Some(ids);
                 ui.close_menu();
             }
-            if !acc.password.is_empty() && ui.button("📋 Sao chép User:Pass").clicked() {
-                ui.ctx()
-                    .copy_text(format!("{}:{}", acc.username, acc.password));
-                ui.close_menu();
-            }
-            if let Some(uid) = acc.user_id {
-                if ui.button("📋 Sao chép UserID").clicked() {
-                    ui.ctx().copy_text(uid.to_string());
+            ui.menu_button("Copy", |ui| {
+                if ui.button("Copy Username").clicked() {
+                    let s = targets
+                        .iter()
+                        .map(|a| a.username.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.ctx().copy_text(s);
                     ui.close_menu();
                 }
-            }
-            ui.separator();
-            if ui.button("📁 Chuyển sang nhóm khác...").clicked() {
-                self.move_group_modal = Some((vec![acc.id.clone()], acc.group.clone()));
+                if ui.button("Copy Password").clicked() {
+                    let s = targets
+                        .iter()
+                        .map(|a| a.password.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.ctx().copy_text(s);
+                    ui.close_menu();
+                }
+                if ui.button("Copy User:Pass Combo").clicked() {
+                    let s = targets
+                        .iter()
+                        .map(|a| format!("{}:{}", a.username, a.password))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.ctx().copy_text(s);
+                    ui.close_menu();
+                }
+                if ui.button("Copy UserId").clicked() {
+                    let s = targets
+                        .iter()
+                        .filter_map(|a| a.user_id.map(|u| u.to_string()))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.ctx().copy_text(s);
+                    ui.close_menu();
+                }
+            });
+            if ui.button("Sort Alphabetically").clicked() {
+                *action_sort_alpha = true;
                 ui.close_menu();
             }
-            if ui
-                .button(RichText::new("🗑 Xóa tài khoản").color(Color32::from_rgb(245, 100, 100)))
-                .clicked()
-            {
-                self.confirm_remove_modal = Some(vec![acc.id.clone()]);
-                ui.close_menu();
-            }
+            ui.menu_button("Groups", |ui| {
+                if ui.button("Toggle Groups").clicked() {
+                    self.settings.show_groups = !self.settings.show_groups;
+                    self.save_settings();
+                    ui.close_menu();
+                }
+                if ui.button("Move Account To...").clicked() {
+                    let ids: Vec<String> = self.selected_ids.iter().cloned().collect();
+                    self.move_group_modal = Some((ids, acc.group.clone()));
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button("Help", |ui| {
+                if ui.button("Info (cre: Ds4n)").clicked() {
+                    self.show_about = true;
+                    ui.close_menu();
+                }
+            });
         });
     }
 
-    fn render_right_panel(&mut self, ui: &mut egui::Ui) {
-        let panel_bg = to_c32(self.theme.panel_bg);
-        let border = to_c32(self.theme.border_color);
-        let accent = to_c32(self.theme.accent);
-        let muted = to_c32(self.theme.text_muted);
+    fn render_classic_right_column(&mut self, ui: &mut egui::Ui) {
         let inp_fg = to_c32(self.theme.input_fg);
-        let radius = egui::CornerRadius::same(self.theme.corner_radius);
+        let text_col = to_c32(self.theme.text_primary);
+        let muted = to_c32(self.theme.text_muted);
 
-        egui::Frame::NONE
-            .fill(panel_bg)
-            .stroke(Stroke::new(1.0_f32, border))
-            .corner_radius(radius)
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("🎮 VÀO GAME / SERVER (TRỰC TIẾP)")
-                            .strong()
-                            .color(accent),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+
+        // ROW 1: `<Place Name (Blox Fruits)>` | `[Multi: ON]` (in UWP's slot!) | `⚙` | `♥ (cre: Ds4n)`
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [132.0, 22.0],
+                egui::Label::new(
+                    RichText::new(&self.current_place_name)
+                        .size(12.5)
+                        .color(text_col),
+                )
+                .truncate(),
+            );
+
+            let lock_on = self.guard.as_ref().is_some_and(|g| g.is_active());
+            let multi_txt = if lock_on {
+                RichText::new("Multi: ON")
+                    .size(11.5)
+                    .color(Color32::from_rgb(88, 228, 138))
+            } else {
+                RichText::new("Multi: OFF")
+                    .size(11.5)
+                    .color(Color32::from_rgb(250, 108, 108))
+            };
+            if ui
+                .add_sized([74.0, 22.0], egui::Button::new(multi_txt))
+                .on_hover_text(if lock_on {
+                    "MultiRoblox Lock đang BẬT (Mở không giới hạn cửa sổ Roblox)"
+                } else {
+                    "Bấm để đóng Roblox đơn nhiệm cũ & kích hoạt khóa MultiRoblox"
+                })
+                .clicked()
+            {
+                self.try_enable_guard(!lock_on);
+                self.refresh_processes();
+            }
+
+            if ui
+                .add_sized(
+                    [24.0, 22.0],
+                    egui::Button::new(RichText::new("⚙").size(14.5)).frame(false),
+                )
+                .on_hover_text("Settings (Cài đặt Roblox Path & Auto-Fill)")
+                .clicked()
+            {
+                self.show_settings = !self.show_settings;
+            }
+
+            if ui
+                .add_sized(
+                    [24.0, 22.0],
+                    egui::Button::new(RichText::new("♥").size(14.0)).frame(false),
+                )
+                .on_hover_text(format!("{APP_NAME} v{APP_VERSION} • cre: {APP_CREDIT}"))
+                .clicked()
+            {
+                self.show_about = !self.show_about;
+            }
+        });
+
+        // ROW 2: `Place ID`   `🕒` `Job ID`
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [76.0, 14.0],
+                egui::Label::new(RichText::new("Place ID").size(11.5).color(text_col)),
+            );
+            let hist_btn = ui
+                .add_sized(
+                    [18.0, 14.0],
+                    egui::Button::new(RichText::new("🕒").size(11.5)).frame(false),
+                )
+                .on_hover_text("Recent Games (Lịch sử game gần đây)");
+            open_dropdown_menu(ui, "recent_games_dropdown", &hist_btn, |ui| {
+                ui.label(RichText::new("Recent Games").strong().size(11.5));
+                ui.separator();
+                if self.settings.recent_games.is_empty() {
+                    ui.label(RichText::new("Chưa có lịch sử").size(11.5).color(muted));
+                } else {
+                    let recents = self.settings.recent_games.clone();
+                    for g in recents {
                         if ui
-                            .small_button("💾 Lưu vào Acc")
-                            .on_hover_text(
-                                "Gán riêng Place ID & Job ID này cho các tài khoản đang chọn",
-                            )
+                            .button(format!("{} ({})", g.name, g.place_id))
                             .clicked()
                         {
-                            let pid = self.settings.saved_place_id.trim().to_string();
-                            let jid = self.settings.saved_job_id.trim().to_string();
-                            let mut count = 0usize;
-                            for a in &mut self.store.accounts {
-                                if self.selected_ids.contains(&a.id) {
-                                    a.saved_place_id = pid.clone();
-                                    a.saved_job_id = jid.clone();
-                                    count += 1;
-                                }
-                            }
-                            self.save_accounts();
-                            self.append_log(&format!(
-                                "Đã lưu PlaceID/JobID riêng cho {count} tài khoản."
-                            ));
+                            self.settings.saved_place_id = g.place_id.to_string();
+                            self.current_place_name = g.name;
+                            self.save_settings();
                         }
-                    });
-                });
-                ui.add_space(4.0);
-
-                egui::Grid::new("place_job_grid")
-                    .num_columns(2)
-                    .spacing([8.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("Place ID / Link:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.settings.saved_place_id)
-                                .text_color(inp_fg)
-                                .hint_text("VD: 2753915549 hoặc dán link game / VIP")
-                                .desired_width(f32::INFINITY),
-                        );
-                        ui.end_row();
-
-                        ui.label("Job ID / VIP:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.settings.saved_job_id)
-                                .text_color(inp_fg)
-                                .hint_text("Để trống = Server ngẫu nhiên, hoặc VIP:code")
-                                .desired_width(f32::INFINITY),
-                        );
-                        ui.end_row();
-                    });
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let selected_accs: Vec<Account> = self
-                        .store
-                        .accounts
-                        .iter()
-                        .filter(|a| self.selected_ids.contains(&a.id))
-                        .cloned()
-                        .collect();
-                    let all_accs = self.visible_accounts();
-
-                    if ui
-                        .add_enabled(
-                            !self.worker_busy && !selected_accs.is_empty(),
-                            egui::Button::new(RichText::new("▶ Join Server (Đã chọn)").strong()),
-                        )
-                        .clicked()
-                    {
-                        self.launch_accounts(selected_accs, true);
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.worker_busy && !all_accs.is_empty(),
-                            egui::Button::new(
-                                RichText::new("🚀 Join Server (TẤT CẢ)")
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(accent),
-                        )
-                        .clicked()
-                    {
-                        self.launch_accounts(all_accs, true);
-                    }
-                    if ui.button("🌐 Server").clicked() {
-                        self.show_server_list = true;
-                        self.request_public_servers();
-                    }
-                });
-            });
-
-        ui.add_space(8.0);
-
-        egui::Frame::NONE
-            .fill(panel_bg)
-            .stroke(Stroke::new(1.0_f32, border))
-            .corner_radius(radius)
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new("👤 QUẢN LÝ TÀI KHOẢN ĐANG CHỌN")
-                        .strong()
-                        .color(accent),
-                );
-                ui.add_space(4.0);
-
-                let has_selection = !self.selected_ids.is_empty() || self.active_id.is_some();
-                ui.add_enabled_ui(has_selection, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Alias:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.edit_alias)
-                                .text_color(inp_fg)
-                                .hint_text("Biệt danh (VD: Farm Chính)")
-                                .desired_width(185.0),
-                        );
-                        if ui.button("Lưu Alias").clicked() {
-                            let val = self.edit_alias.trim().to_string();
-                            for a in &mut self.store.accounts {
-                                if self.selected_ids.contains(&a.id)
-                                    || self.active_id.as_deref() == Some(a.id.as_str())
-                                {
-                                    a.alias = val.clone();
-                                }
-                            }
-                            self.save_accounts();
-                            self.append_log("Đã cập nhật Alias.");
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Nhóm:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.edit_group)
-                                .text_color(inp_fg)
-                                .hint_text("VD: 001 Blox Fruits")
-                                .desired_width(180.0),
-                        );
-                        if ui.button("Đặt Nhóm").clicked() {
-                            let val = if self.edit_group.trim().is_empty() {
-                                "Default".to_string()
-                            } else {
-                                self.edit_group.trim().to_string()
-                            };
-                            for a in &mut self.store.accounts {
-                                if self.selected_ids.contains(&a.id)
-                                    || self.active_id.as_deref() == Some(a.id.as_str())
-                                {
-                                    a.group = val.clone();
-                                }
-                            }
-                            self.save_accounts();
-                            self.append_log(&format!("Đã chuyển tài khoản vào nhóm '{val}'."));
-                        }
-                    });
-
-                    if let Some(aid) = self.active_id.clone() {
-                        ui.horizontal(|ui| {
-                            ui.label("User:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.edit_username)
-                                    .text_color(inp_fg)
-                                    .desired_width(98.0),
-                            );
-                            ui.label("Pass:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.edit_password)
-                                    .text_color(inp_fg)
-                                    .password(!self.show_edit_password)
-                                    .desired_width(92.0),
-                            );
-                            if ui
-                                .small_button(if self.show_edit_password { "🙈" } else { "👁" })
-                                .clicked()
-                            {
-                                self.show_edit_password = !self.show_edit_password;
-                            }
-                            if ui.small_button("Lưu").clicked() {
-                                if let Some(a) =
-                                    self.store.accounts.iter_mut().find(|x| x.id == aid)
-                                {
-                                    a.username = self.edit_username.trim().to_string();
-                                    a.password = self.edit_password.clone();
-                                    self.save_accounts();
-                                    self.append_log("Đã lưu Username / Password.");
-                                }
-                            }
-                        });
-                    }
-
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.edit_description)
-                            .text_color(inp_fg)
-                            .hint_text(
-                                "Ghi chú tài khoản (Level, vật phẩm, trái ác quỷ, ghi chú farm...)",
-                            )
-                            .desired_rows(3)
-                            .desired_width(f32::INFINITY),
-                    );
-                    if ui.button("💾 Lưu Ghi chú (Set Description)").clicked() {
-                        let desc = self.edit_description.clone();
-                        for a in &mut self.store.accounts {
-                            if self.selected_ids.contains(&a.id)
-                                || self.active_id.as_deref() == Some(a.id.as_str())
-                            {
-                                a.description = desc.clone();
-                            }
-                        }
-                        self.save_accounts();
-                        self.append_log("Đã lưu ghi chú tài khoản.");
-                    }
-                });
-            });
-
-        ui.add_space(8.0);
-
-        egui::Frame::NONE
-            .fill(panel_bg)
-            .stroke(Stroke::new(1.0_f32, border))
-            .corner_radius(radius)
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "🖥 CỬA SỔ ROBLOX ĐANG CHẠY ({})",
-                            self.running_procs.len()
-                        ))
-                        .strong()
-                        .color(accent),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                !self.running_procs.is_empty(),
-                                egui::Button::new(
-                                    RichText::new("🛑 Đóng Tất Cả (Stop All)")
-                                        .color(Color32::from_rgb(255, 115, 115))
-                                        .strong(),
-                                ),
-                            )
-                            .clicked()
-                        {
-                            self.cancel_flag.store(true, Ordering::SeqCst);
-                            let killed = multi_instance::stop_all_roblox();
-                            self.append_log(&format!("Đã đóng {killed} cửa sổ Roblox."));
-                            self.refresh_processes();
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-
-                let mut kill_pid: Option<u32> = None;
-                egui::ScrollArea::vertical()
-                    .id_salt("running_instances_scroll")
-                    .max_height(105.0)
-                    .show(ui, |ui| {
-                        if self.running_procs.is_empty() {
-                            ui.label(
-                                RichText::new("Chưa có cửa sổ Roblox nào đang mở.")
-                                    .size(12.0)
-                                    .color(muted),
-                            );
-                        } else {
-                            for (i, proc) in self.running_procs.iter().enumerate() {
-                                let owner = self
-                                    .pid_to_account
-                                    .get(&proc.pid)
-                                    .map(|(_, u)| u.as_str())
-                                    .unwrap_or("Cửa sổ ngoài / Trắng");
-                                let mins = proc.uptime_secs / 60;
-                                let secs = proc.uptime_secs % 60;
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("#{}", i + 1))
-                                            .strong()
-                                            .color(accent),
-                                    );
-                                    ui.label(format!("PID {}", proc.pid));
-                                    ui.label(RichText::new(owner).strong());
-                                    ui.label(
-                                        RichText::new(format!("{mins}m {secs:02}s")).color(muted),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.small_button("✖ Đóng").clicked() {
-                                                kill_pid = Some(proc.pid);
-                                            }
-                                        },
-                                    );
-                                });
-                            }
-                        }
-                    });
-
-                if let Some(pid) = kill_pid {
-                    if multi_instance::kill_process(pid) {
-                        self.append_log(&format!("Đã đóng cửa sổ Roblox PID {pid}."));
-                        self.refresh_processes();
                     }
                 }
-
-                ui.separator();
-                ui.label(
-                    RichText::new("📜 NHẬT KÝ HOẠT ĐỘNG")
-                        .size(11.5)
-                        .strong()
-                        .color(muted),
-                );
-                egui::ScrollArea::vertical()
-                    .id_salt("activity_log_scroll")
-                    .stick_to_bottom(true)
-                    .max_height(105.0)
-                    .show(ui, |ui| {
-                        for line in &self.logs {
-                            ui.label(
-                                RichText::new(line)
-                                    .monospace()
-                                    .size(11.2)
-                                    .color(Color32::from_rgb(130, 214, 172)),
-                            );
-                        }
-                    });
             });
+            ui.label(RichText::new("Job ID").size(11.5).color(text_col));
+        });
+
+        // ROW 3: `[2753915549]` `🔀` `[Job ID]` `💾`
+        ui.horizontal(|ui| {
+            let pid_resp = ui.add_sized(
+                [76.0, 20.0],
+                egui::TextEdit::singleline(&mut self.settings.saved_place_id).text_color(inp_fg),
+            );
+            if pid_resp.changed() {
+                self.place_edit_changed_at = Some(Instant::now());
+            }
+
+            let shuf_col = if self.settings.shuffle_job_id {
+                Color32::from_rgb(87, 245, 102)
+            } else {
+                text_col
+            };
+            if ui
+                .add_sized(
+                    [20.0, 20.0],
+                    egui::Button::new(RichText::new("🔀").size(12.0).color(shuf_col)).frame(false),
+                )
+                .on_hover_text("Shuffle Job ID (Tự chọn server ngẫu nhiên khi Join Server)")
+                .clicked()
+            {
+                self.settings.shuffle_job_id = !self.settings.shuffle_job_id;
+                self.save_settings();
+            }
+
+            ui.add_sized(
+                [138.0, 20.0],
+                egui::TextEdit::singleline(&mut self.settings.saved_job_id).text_color(inp_fg),
+            );
+
+            if ui
+                .add_sized(
+                    [22.0, 20.0],
+                    egui::Button::new(RichText::new("💾").size(12.5)).frame(false),
+                )
+                .on_hover_text("Saves PlaceId + JobId to selected account(s)")
+                .clicked()
+            {
+                let pid = self.settings.saved_place_id.trim().to_string();
+                let jid = self.settings.saved_job_id.trim().to_string();
+                for a in &mut self.store.accounts {
+                    if self.selected_ids.contains(&a.id) {
+                        a.saved_place_id = pid.clone();
+                        a.saved_job_id = jid.clone();
+                    }
+                }
+                self.save_accounts();
+                self.append_log("Saved PlaceID/JobID to selected account(s).");
+            }
+        });
+
+        // ROW 4: `[ Join Server ]` (198px) | `[ Utilities ]` (65px)
+        ui.horizontal(|ui| {
+            let sel = self.selected_accounts_list();
+            if ui
+                .add_enabled(
+                    !self.worker_busy && !sel.is_empty(),
+                    egui::Button::new("Join Server").min_size(egui::vec2(196.0, 23.0)),
+                )
+                .on_hover_text("Vào thẳng Place ID / Job ID cho tài khoản đang chọn (Giữ Shift để vào TẤT CẢ acc)")
+                .clicked()
+            {
+                if ui.input(|i| i.modifiers.shift) {
+                    let all = self.ordered_accounts();
+                    self.launch_accounts(all, true);
+                } else {
+                    self.launch_accounts(sel, true);
+                }
+            }
+            if ui
+                .add_sized([66.0, 23.0], egui::Button::new("Utilities"))
+                .on_hover_text("Server List (Danh sách Server công khai)")
+                .clicked()
+            {
+                self.show_server_list = !self.show_server_list;
+                if self.show_server_list {
+                    self.request_public_servers();
+                }
+            }
+        });
+
+        // ROW 5: `Username` `[          ]` `[ Follow ]`
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [58.0, 20.0],
+                egui::Label::new(RichText::new("Username").size(12.0).color(text_col)),
+            );
+            ui.add_sized(
+                [133.0, 20.0],
+                egui::TextEdit::singleline(&mut self.settings.saved_follow_user).text_color(inp_fg),
+            );
+            let sel = self.selected_accounts_list();
+            if ui
+                .add_enabled(
+                    !self.worker_busy && !sel.is_empty(),
+                    egui::Button::new("Follow").min_size(egui::vec2(66.0, 23.0)),
+                )
+                .on_hover_text("Follow người chơi vào game của họ")
+                .clicked()
+            {
+                self.follow_target_user(sel);
+            }
+        });
+
+        // ROW 6: `[ Alias               ]` `[ Set Alias ]`
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [196.0, 20.0],
+                egui::TextEdit::singleline(&mut self.edit_alias)
+                    .text_color(inp_fg)
+                    .hint_text("Alias"),
+            );
+            if ui
+                .add_sized([66.0, 23.0], egui::Button::new("Set Alias"))
+                .clicked()
+            {
+                let val = self.edit_alias.trim().to_string();
+                for a in &mut self.store.accounts {
+                    if self.selected_ids.contains(&a.id) {
+                        a.alias = val.clone();
+                    }
+                }
+                self.save_accounts();
+            }
+        });
+
+        // ROW 7: `[ Description (multiline) ]` — expands smoothly if user resizes window vertically!
+        let desc_height = (ui.available_height() - 56.0).max(74.0);
+        egui::ScrollArea::vertical()
+            .id_salt("desc_box_scroll")
+            .max_height(desc_height)
+            .show(ui, |ui| {
+                ui.add_sized(
+                    [267.0, desc_height],
+                    egui::TextEdit::multiline(&mut self.edit_description)
+                        .text_color(inp_fg)
+                        .hint_text("Description"),
+                );
+            });
+
+        // ROW 8: `[ Set Description ]` (131px) | `[ Account Utilities ]` (131px)
+        ui.horizontal(|ui| {
+            if ui
+                .add_sized([131.0, 23.0], egui::Button::new("Set Description"))
+                .clicked()
+            {
+                let val = self.edit_description.clone();
+                for a in &mut self.store.accounts {
+                    if self.selected_ids.contains(&a.id) {
+                        a.description = val.clone();
+                    }
+                }
+                self.save_accounts();
+            }
+            if ui
+                .add_sized([131.0, 23.0], egui::Button::new("Account Utilities"))
+                .on_hover_text("Sửa User/Pass, Nhóm, Auto-Fill hoặc Làm mới phiên cho tài khoản")
+                .clicked()
+            {
+                self.show_account_utilities = !self.show_account_utilities;
+            }
+        });
+
+        // ROW 9: `[ Edit Theme ]` (131px) | `[ Account Control ]` (131px)
+        ui.horizontal(|ui| {
+            if ui
+                .add_sized([131.0, 23.0], egui::Button::new("Edit Theme"))
+                .clicked()
+            {
+                self.show_theme_editor = !self.show_theme_editor;
+            }
+            let ctrl_label = if self.running_procs.is_empty() {
+                "Account Control".to_string()
+            } else {
+                format!("Account Control ({})", self.running_procs.len())
+            };
+            if ui
+                .add_sized([131.0, 23.0], egui::Button::new(ctrl_label))
+                .on_hover_text(
+                    "Quản lý các cửa sổ MultiRoblox đang chạy, Mở Tất Cả Acc, Stop All & Nhật ký",
+                )
+                .clicked()
+            {
+                self.show_account_control = !self.show_account_control;
+            }
+        });
     }
+}
+
+fn draw_header_divider(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 16.0), Sense::hover());
+    ui.painter().line_segment(
+        [rect.center_top(), rect.center_bottom()],
+        Stroke::new(1.0_f32, Color32::from_rgb(208, 208, 208)),
+    );
+}
+
+fn open_dropdown_menu(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    trigger: &egui::Response,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let popup_id = ui.make_persistent_id(id_salt);
+    if trigger.clicked() {
+        ui.memory_mut(|mem| mem.toggle_popup(popup_id));
+    }
+    egui::popup::popup_below_widget(
+        ui,
+        popup_id,
+        trigger,
+        egui::PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            ui.set_min_width(195.0);
+            add_contents(ui);
+        },
+    );
+}
+
+fn render_split_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    main_w: f32,
+    arrow_w: f32,
+    h: f32,
+    _border: Color32,
+) -> (egui::Response, egui::Response) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(main_w + arrow_w, h),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let r_main = ui.add_sized([main_w, h], egui::Button::new(label));
+            let r_arrow =
+                ui.add_sized([arrow_w, h], egui::Button::new(RichText::new("▾").size(10.0)));
+            (r_main, r_arrow)
+        },
+    )
+    .inner
 }

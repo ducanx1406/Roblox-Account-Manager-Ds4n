@@ -1,6 +1,6 @@
 [package]
 name = "roblox-account-manager-ds4n"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 authors = ["Ds4n (Cao Duc An)"]
 description = "Lightweight native Roblox Account Manager + Multi-Instance Launcher for Vietnam (no web login required) by Ds4n"

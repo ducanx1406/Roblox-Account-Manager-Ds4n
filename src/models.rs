@@ -132,6 +132,12 @@ pub struct PlaceTarget {
     pub private_server_link_code: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecentGame {
+    pub place_id: u64,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -146,6 +152,9 @@ pub struct AppSettings {
     pub login_box_rel_y: f32,
     pub saved_place_id: String,
     pub saved_job_id: String,
+    pub saved_follow_user: String,
+    pub shuffle_job_id: bool,
+    pub recent_games: Vec<RecentGame>,
 }
 
 impl Default for AppSettings {
@@ -162,11 +171,33 @@ impl Default for AppSettings {
             login_box_rel_y: 0.41,
             saved_place_id: "2753915549".to_string(),
             saved_job_id: String::new(),
+            saved_follow_user: String::new(),
+            shuffle_job_id: false,
+            recent_games: Vec::new(),
         }
     }
 }
 
 impl AppSettings {
+    pub fn record_recent_game(&mut self, place_id: u64, name: &str) {
+        self.recent_games.retain(|g| g.place_id != place_id);
+        let label = if name.trim().is_empty() {
+            format!("Place {place_id}")
+        } else {
+            name.trim().to_string()
+        };
+        self.recent_games.insert(
+            0,
+            RecentGame {
+                place_id,
+                name: label,
+            },
+        );
+        if self.recent_games.len() > 8 {
+            self.recent_games.truncate(8);
+        }
+    }
+
     pub fn load_from(path: &Path) -> Self {
         std::fs::read_to_string(path)
             .ok()
@@ -365,6 +396,20 @@ pub fn build_roblox_launch_arg(target: Option<&PlaceTarget>) -> String {
     format!("roblox://experiences/start?placeId={place_id}")
 }
 
+pub fn build_follow_launch_arg(
+    target_user_id: u64,
+    presence_place_id: Option<u64>,
+    presence_job_id: Option<&str>,
+) -> String {
+    if let Some(pid) = presence_place_id {
+        if let Some(jid) = presence_job_id.filter(|s| !s.trim().is_empty()) {
+            return format!("roblox://experiences/start?placeId={pid}&gameInstanceId={jid}");
+        }
+        return format!("roblox://experiences/start?placeId={pid}");
+    }
+    format!("roblox://experiences/start?userId={target_user_id}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,5 +535,32 @@ mod tests {
         assert_eq!(recovered.accounts[0].alias, "Main Farm");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_games_mru_dedupes_and_caps_at_eight() {
+        let mut s = AppSettings::default();
+        for i in 1..=10 {
+            s.record_recent_game(1000 + i, &format!("Game {i}"));
+        }
+        assert_eq!(s.recent_games.len(), 8);
+        assert_eq!(s.recent_games[0].place_id, 1010);
+
+        s.record_recent_game(1005, "Game 5 Updated");
+        assert_eq!(s.recent_games.len(), 8);
+        assert_eq!(s.recent_games[0].place_id, 1005);
+        assert_eq!(s.recent_games[0].name, "Game 5 Updated");
+    }
+
+    #[test]
+    fn build_follow_launch_arg_prefers_exact_presence_and_falls_back_to_userid() {
+        assert_eq!(
+            build_follow_launch_arg(999, Some(2753915549), Some("job-abc")),
+            "roblox://experiences/start?placeId=2753915549&gameInstanceId=job-abc"
+        );
+        assert_eq!(
+            build_follow_launch_arg(999, None, None),
+            "roblox://experiences/start?userId=999"
+        );
     }
 }

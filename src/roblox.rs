@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, VK_A, VK_BACK,
@@ -364,6 +365,123 @@ pub fn fetch_public_servers(place_id: u64) -> Result<Vec<PublicServer>, String> 
         .collect())
 }
 
+#[derive(Deserialize)]
+struct EconomyAssetResp {
+    #[serde(rename = "Name", default)]
+    name: String,
+}
+
+/// Resolves a Roblox `Place ID` to its display title (e.g. `2753915549` -> `"Blox Fruits"`) via `economy.roblox.com`.
+pub fn fetch_place_name(place_id: u64) -> Option<String> {
+    let url = format!("https://economy.roblox.com/v2/assets/{place_id}/details");
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(5))
+        .build();
+    let resp = agent
+        .get(&url)
+        .set("Accept", "application/json")
+        .call()
+        .ok()?;
+    let parsed: EconomyAssetResp = resp.into_json().ok()?;
+    let trimmed = parsed.name.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[derive(Deserialize)]
+struct UsernameLookupResp {
+    #[serde(default)]
+    data: Vec<UsernameLookupEntry>,
+}
+
+#[derive(Deserialize)]
+struct UsernameLookupEntry {
+    id: u64,
+}
+
+/// Resolves a Roblox username to its numeric `UserId` via `users.roblox.com`.
+pub fn resolve_username_to_id(username: &str) -> Result<u64, String> {
+    let clean = username.trim();
+    if clean.is_empty() {
+        return Err("Chưa nhập Username cần Follow.".into());
+    }
+    if let Ok(id) = clean.parse::<u64>() {
+        return Ok(id);
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(5))
+        .build();
+    let resp = agent
+        .post("https://users.roblox.com/v1/usernames/users")
+        .set("Accept", "application/json")
+        .send_json(ureq::json!({
+            "usernames": [clean],
+            "excludeBannedUsers": false
+        }))
+        .map_err(|e| format!("Không tra cứu được Username '{clean}': {e}"))?;
+    let parsed: UsernameLookupResp = resp
+        .into_json()
+        .map_err(|e| format!("Dữ liệu Username lỗi: {e}"))?;
+    parsed
+        .data
+        .first()
+        .map(|u| u.id)
+        .ok_or_else(|| format!("Không tìm thấy người chơi '{clean}'."))
+}
+
+#[derive(Deserialize)]
+struct PresenceResp {
+    #[serde(rename = "userPresences", default)]
+    user_presences: Vec<PresenceEntry>,
+}
+
+#[derive(Deserialize)]
+struct PresenceEntry {
+    #[serde(rename = "placeId")]
+    place_id: Option<u64>,
+    #[serde(rename = "gameId")]
+    game_id: Option<String>,
+}
+
+/// Checks a target user's active game instance via `presence.roblox.com` if available.
+pub fn fetch_user_presence(
+    target_user_id: u64,
+    session_token: Option<&str>,
+) -> Option<(Option<u64>, Option<String>)> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(5))
+        .build();
+    let mut req = agent
+        .post("https://presence.roblox.com/v1/presence/users")
+        .set("Accept", "application/json");
+    if let Some(tok) = session_token.and_then(|t| crypto::clean_roblosecurity_token(t).ok()) {
+        req = req.set("Cookie", &format!(".ROBLOSECURITY={tok}"));
+    }
+    let resp = req
+        .send_json(ureq::json!({ "userIds": [target_user_id] }))
+        .ok()?;
+    let parsed: PresenceResp = resp.into_json().ok()?;
+    let first = parsed.user_presences.into_iter().next()?;
+    Some((first.place_id, first.game_id))
+}
+
+/// Applies Windows 10/11 immersive dark titlebar (`DwmSetWindowAttribute` 20 / 19) to our own process window.
+pub fn apply_process_dark_titlebar(dark: bool) {
+    if let Some(hwnd_val) = find_window_for_pid(std::process::id()) {
+        let hwnd = hwnd_val as HWND;
+        let val: i32 = if dark { 1 } else { 0 };
+        // SAFETY: Valid `i32` attribute buffer passed to Win32 `DwmSetWindowAttribute` for our own HWND.
+        unsafe {
+            if DwmSetWindowAttribute(hwnd, 20, &val as *const _ as *const _, 4) != 0 {
+                let _ = DwmSetWindowAttribute(hwnd, 19, &val as *const _ as *const _, 4);
+            }
+        }
+    }
+}
+
 pub fn import_current_local_account() -> Result<Account, String> {
     let cookie_path =
         default_cookies_dat_path().ok_or("Không tìm thấy thư mục %LOCALAPPDATA%\\Roblox")?;
@@ -663,6 +781,7 @@ pub fn launch_account_instance(
     player_exe: &Path,
     account: Option<&Account>,
     place_target: Option<&PlaceTarget>,
+    override_launch_arg: Option<&str>,
     known_tokens: &HashSet<String>,
     auto_fill: bool,
     auto_fill_delay_ms: u64,
@@ -690,7 +809,10 @@ pub fn launch_account_instance(
     let guard = CookieSwapGuard::prepare(&cookie_path, desired_session.as_deref())?;
 
     let arg = if has_saved_session {
-        crate::models::build_roblox_launch_arg(place_target)
+        match override_launch_arg {
+            Some(custom) if !custom.is_empty() => custom.to_string(),
+            _ => crate::models::build_roblox_launch_arg(place_target),
+        }
     } else {
         "-app".to_string()
     };
