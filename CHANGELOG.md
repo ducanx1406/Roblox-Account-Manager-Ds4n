@@ -2,6 +2,19 @@
 
 All notable changes to **Roblox Account Manager • by Ds4n** will be documented in this file.
 
+## [2.0.0] - 2026-12-08
+
+### Changed
+- **Classic RAM Compact GUI Foundation (`792x310`):** Rebuilt the main window interface to match the authentic classic **Roblox Account Manager** dark layout pixel-for-pixel:
+  - Native Windows 10/11 dark titlebar (`DwmSetWindowAttribute`), classic white-circle two-person badge icon, and `Roblox Account Manager • cre: Ds4n` branding.
+  - White `Username | Alias | Description` table header strip, dark `#191B20` accounts surface, collapsible steel-blue `Default` group dividers (`^`/`v`), and full multi-select (`Click`, `Ctrl+Click`, `Shift+Click`, `Ctrl+A`) without row checkbox clutter.
+  - Exact right-hand control grid (`Place ID` with live `Blox Fruits` game title lookup via `economy.roblox.com`, `🕒` Recent Games popup, `🔀` Shuffle Server toggle, `Job ID`, `💾` Save to Account, `Join Server`, `Utilities` / Server List, `Username` + `Follow`, `Alias` + `Set Alias`, `Description` + `Set Description`, `Account Utilities`, `Edit Theme`, and `Account Control`).
+- **Integrated Vietnam Direct-Client Controls into Classic RAM Slots:**
+  - Replaced legacy web `Open Browser ▾` with **`[ Launch Roblox ▾ ]`** + **`[ Launch All ]`** on the bottom-left bar.
+  - Placed **`[ Multi: ON / OFF ]`** MultiRoblox kernel lock button directly in the top-right header row beside `⚙` (Settings) and `♥` (`cre: Ds4n` Info).
+- **Expanded Custom Theme Editor (15 Color Tokens & 7 Presets):**
+  - Added **`RAM Dark (Default)`** preset (`0px` sharp flat corners, `#222222` forms, `#333333` inputs, `#FFFFFF` table header, `#0078D7` highlight) alongside 6 additional presets, `Dark Top Bar` toggle, and `Show Headers` toggle.
+
 ## [1.0.0] - 2026-12-07
 
 ### Added

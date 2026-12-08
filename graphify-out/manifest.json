@@ -6,16 +6,16 @@
     "semantic_hash": "cce5893bd662bef1efc3d410d9561322"
   },
   "Cargo.toml": {
-    "mtime": 1796657494.8123689,
-    "seen": 1796659031.9402711,
-    "ast_hash": "004a4fd18e602429b713720ff0963b17",
-    "semantic_hash": "004a4fd18e602429b713720ff0963b17"
+    "mtime": 1796687476.8121738,
+    "seen": 1796688201.3904386,
+    "ast_hash": "b889c83ccb59a23415d85505e5c626f3",
+    "semantic_hash": ""
   },
   "src/app.rs": {
-    "mtime": 1796686275.340032,
-    "seen": 1796686382.143795,
-    "ast_hash": "99d9be4fc11c2b1ec231399a4854820a",
-    "semantic_hash": "99d9be4fc11c2b1ec231399a4854820a"
+    "mtime": 1796687985.4939437,
+    "seen": 1796688201.3904386,
+    "ast_hash": "fbff229a94f1309585f389c1a252e3d1",
+    "semantic_hash": ""
   },
   "src/crypto.rs": {
     "mtime": 1796658355.0511868,
@@ -24,10 +24,10 @@
     "semantic_hash": "7cfc273f71d4e1f99e875cad5fab43c1"
   },
   "src/dialogs.rs": {
-    "mtime": 1796686275.6382391,
-    "seen": 1796686382.143795,
-    "ast_hash": "4e8f9f0e2c2423233f22f205b1f354b9",
-    "semantic_hash": "4e8f9f0e2c2423233f22f205b1f354b9"
+    "mtime": 1796687862.3678691,
+    "seen": 1796688201.3904386,
+    "ast_hash": "984261933a7f27245f8092e0574b0fae",
+    "semantic_hash": ""
   },
   "src/lib.rs": {
     "mtime": 1796658602.0115845,
@@ -36,16 +36,16 @@
     "semantic_hash": "25b0d132db8aeb3b7a7a12b7897a303d"
   },
   "src/main.rs": {
-    "mtime": 1796658602.0406396,
-    "seen": 1796659031.9402711,
-    "ast_hash": "bc9ccc8ff73e94685a59c8910bfc6609",
-    "semantic_hash": "bc9ccc8ff73e94685a59c8910bfc6609"
+    "mtime": 1796687985.3968842,
+    "seen": 1796688201.3904386,
+    "ast_hash": "34f5dbb5c3473ae85a5a1bb118843333",
+    "semantic_hash": ""
   },
   "src/models.rs": {
-    "mtime": 1796659286.4832983,
-    "seen": 1796686382.143795,
-    "ast_hash": "b4b46be661cbefbbc7adb580a955f2de",
-    "semantic_hash": "b4b46be661cbefbbc7adb580a955f2de"
+    "mtime": 1796687582.22235,
+    "seen": 1796688201.3904386,
+    "ast_hash": "c0437069e7d8d039d920fb649011a573",
+    "semantic_hash": ""
   },
   "src/multi_instance.rs": {
     "mtime": 1796659286.588489,
@@ -54,21 +54,57 @@
     "semantic_hash": "99bb610c898538b24e1d779e1d8de818"
   },
   "src/roblox.rs": {
-    "mtime": 1796659366.6428761,
-    "seen": 1796686382.143795,
-    "ast_hash": "47f625b75160d01040a15a9df8805ad1",
-    "semantic_hash": "47f625b75160d01040a15a9df8805ad1"
+    "mtime": 1796687582.583796,
+    "seen": 1796688201.3904386,
+    "ast_hash": "4ec98af524dfabaeb975706b0f410545",
+    "semantic_hash": ""
   },
   "src/theme.rs": {
-    "mtime": 1796659286.435654,
-    "seen": 1796686382.143795,
-    "ast_hash": "35e067640ea57e59dbef6f1c6f6ecbf7",
-    "semantic_hash": "35e067640ea57e59dbef6f1c6f6ecbf7"
+    "mtime": 1796687582.2787797,
+    "seen": 1796688201.3904386,
+    "ast_hash": "cfe04802e5ad78528fceaa71f1e99367",
+    "semantic_hash": ""
   },
   "tests/integration.rs": {
     "mtime": 1796658795.0101638,
     "seen": 1796659031.9402711,
     "ast_hash": "f769ba75e11d3bcfe964ec40d2e721a7",
     "semantic_hash": "f769ba75e11d3bcfe964ec40d2e721a7"
+  },
+  "CHANGELOG.md": {
+    "mtime": 1796687958.551565,
+    "seen": 1796688201.3904386,
+    "ast_hash": "b6174e6e54de5e570745378505d47ba6",
+    "semantic_hash": ""
+  },
+  "README.md": {
+    "mtime": 1796688241.17723,
+    "seen": 1796688253.7978067,
+    "ast_hash": "628927a16eba69f7d919c9b0efa20ec9",
+    "semantic_hash": ""
+  },
+  "docs/HUONG_DAN_CHI_TIET.md": {
+    "mtime": 1796687958.701268,
+    "seen": 1796688201.3904386,
+    "ast_hash": "932dc8ea87e4d2e331f161ca50b705ff",
+    "semantic_hash": ""
+  },
+  "docs/plans/2026-12-07-ram-ds4n-plan.md": {
+    "mtime": 1796657469.9176874,
+    "seen": 1796688201.3904386,
+    "ast_hash": "6285eca3c71d4d68b3e7e55d860ca752",
+    "semantic_hash": ""
+  },
+  "docs/specs/2026-12-07-ram-ds4n-design.md": {
+    "mtime": 1796657469.9049919,
+    "seen": 1796688201.3904386,
+    "ast_hash": "7bba47124244251bb65773e7d3a9a420",
+    "semantic_hash": ""
+  },
+  "docs/specs/2026-12-08-ram-ds4n-v2-gui-delta.md": {
+    "mtime": 1796687476.8564968,
+    "seen": 1796688201.3904386,
+    "ast_hash": "c205b642dba996e2f9a2714cb9abd9ca",
+    "semantic_hash": ""
   }
 }

@@ -1,6 +1,18 @@
-# Hướng Dẫn Chi Tiết Từng Phân Đoạn — Roblox Account Manager • by Ds4n (`v1.0.0`)
+# Hướng Dẫn Chi Tiết Từng Phân Đoạn — Roblox Account Manager • cre: Ds4n (`v2.0.0`)
 
-Tài liệu này giải thích đầy đủ, dễ hiểu từng bước sử dụng cũng như cách vận hành bên trong từng phân đoạn của phần mềm **Roblox Account Manager • by Ds4n**.
+Tài liệu này hướng dẫn chi tiết từng nút bấm trên nền **giao diện Roblox Account Manager truyền thống (`v2.0.0`)** kèm các tính năng bổ sung riêng cho người dùng Việt Nam (**MultiRoblox + Launch All + Không qua Web**).
+
+---
+
+## Tổng Quan Bố Cục Giao Diện Chuẩn RAM (`v2.0.0`)
+
+- **Cột Trái:**
+  - Bảng tài khoản nền tối `#191B20` với thanh tiêu đề trắng `Username | Alias | Description` và thanh nhóm màu xanh `Default ──────── ^` (bấm để thu gọn/mở rộng nhóm; hỗ trợ `Click`, `Ctrl+Click`, `Shift+Click`, `Ctrl+A` và `Nhấp đúp` để mở nhanh).
+  - Hàng nút dưới cùng: **`[ Add Account ▾ ]`** • **`[ Remove ]`** • **`[ ] Hide Usernames`** • **`[ Launch Roblox ▾ ]`** (thay cho *Open Browser* cũ) • **`[ Launch All ]`** (mở đồng loạt tất cả tài khoản!).
+- **Cột Phải (`270px` chuẩn RAM):**
+  - Hàng trên cùng: Tên game tự nhận diện (ví dụ **`Blox Fruits`**) • Nút khóa đa nhiệm **`[ Multi: ON ]`** (nằm đúng vị trí nút `UWP` quen thuộc) • **`⚙`** (Settings) • **`♥`** (`cre: Ds4n`).
+  - Cụm vào Server: `Place ID` + `🕒` (Lịch sử game gần đây) + `🔀` (Shuffle random server) + `Job ID` + `💾` (Lưu Place/Job riêng cho acc) + **`[ Join Server ]`** + **`[ Utilities ]`** (Server List).
+  - Cụm theo dõi & chỉnh sửa: `Username` + **`[ Follow ]`** • `Alias` + **`[ Set Alias ]`** • `Description` + **`[ Set Description ]`** + **`[ Account Utilities ]`** (Sửa User/Pass, Nhóm, Auto-Fill, Làm mới phiên) • **`[ Edit Theme ]`** + **`[ Account Control ]`** (Quản lý các cửa sổ MultiRoblox đang chạy, Stop All & Nhật ký).
 
 ---
 
